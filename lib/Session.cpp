@@ -24,22 +24,32 @@
 
 // Own
 #include "Session.h"
+#include <QDateTime>
 
 // Standard
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+
+#include "Screen.h"
+#include "konsole_wcwidth.h"
 
 // Qt
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QStringList>
-#include <QFile>
+#include <QTextStream>
 #include <QtDebug>
 #include <QRegularExpression>
 
+#include "TerminalCharacterDecoder.h"
+
 #include "Pty.h"
 #include "PersistentPty.h"
+#include "protocol.h"
+#include "ScreenWindow.h"
 //#include "kptyprocess.h"
 #include "TerminalDisplay.h"
 #include "ShellCommand.h"
@@ -50,6 +60,29 @@
 
 using namespace Konsole;
 using namespace Qt::Literals::StringLiterals;
+
+namespace {
+bool isInteractiveShellProcess(const QString &name)
+{
+    static const QStringList shellNames = {
+        QStringLiteral("bash"),
+        QStringLiteral("zsh"),
+        QStringLiteral("fish"),
+        QStringLiteral("sh"),
+        QStringLiteral("dash"),
+        QStringLiteral("ksh"),
+        QStringLiteral("csh"),
+        QStringLiteral("tcsh"),
+        QStringLiteral("ash"),
+        QStringLiteral("nu"),
+        QStringLiteral("xonsh"),
+        QStringLiteral("pwsh"),
+        QStringLiteral("login")
+    };
+
+    return shellNames.contains(name, Qt::CaseInsensitive);
+}
+} // namespace
 
 int Session::lastSessionId = 0;
 
@@ -77,6 +110,11 @@ Session::Session(bool usePersistentPty, QObject* parent) :
         , _usePersistentPty(usePersistentPty)
         , _waitingForPrompt(false)
         , _scrollPendingCount(0)
+        , _hasEstablishedTerminalSize(false)
+        , _shouldSnapViewsOnInitialSizeEstablish(false)
+        , _remoteInflatedEmulationActive(false)
+        , _lastKnownForegroundProcessName()
+        , _lastKnownForegroundWasInteractiveShell(false)
 {
     _sessionId = ++lastSessionId;
 
@@ -108,6 +146,19 @@ Session::Session(bool usePersistentPty, QObject* parent) :
             this, SLOT(onViewSizeChange(int, int)));
     connect(_emulation, &Vt102Emulation::cursorChanged,
             this, &Session::cursorChanged);
+    connect(_emulation, &Vt102Emulation::cursorVisibilityChanged,
+            this, &Session::cursorVisibilityChanged);
+
+    // Mac-authoritative scrollback: relay history mutation observers from
+    // Emulation up to our own signals so PersistentPty (and beyond, the
+    // daemon → remote-client fanout) can forward authoritative pushes.
+    // Both are direct connections — emit during the originating call so
+    // the push prefix's applies_after_output_seq mark stays in sync with
+    // the bytes the daemon has already fanned out.
+    connect(_emulation, &Emulation::historyAppended,
+            this, &Session::historyAppended);
+    connect(_emulation, &Emulation::historyRebuilt,
+            this, &Session::historyRebuilt);
 
     //connect teletype to emulation backend
     _shellProcess->setUtf8Mode(true);
@@ -119,12 +170,13 @@ Session::Session(bool usePersistentPty, QObject* parent) :
     _monitorTimer->setSingleShot(true);
     connect(_monitorTimer, SIGNAL(timeout()), this, SLOT(monitorTimerDone()));
 
-    // Coalesce rapid size changes (e.g. during tab switch when StackLayout
-    // toggles visibility and Qt resizes the terminal in multiple steps).
-    // Only the final size after the sequence settles triggers SIGWINCH.
+    // Coalesce live-resize bursts so the QML view can repaint immediately
+    // while the PTY/shell only sees the settled size. A short interval lets
+    // slow drag events leak repeated SIGWINCH updates, which makes prompts
+    // redraw against every intermediate height and appear to follow the drag.
     _resizeTimer = new QTimer(this);
     _resizeTimer->setSingleShot(true);
-    _resizeTimer->setInterval(50);
+    _resizeTimer->setInterval(200);
     connect(_resizeTimer, &QTimer::timeout, this, &Session::updateTerminalSize);
 }
 
@@ -156,6 +208,196 @@ void Session::_connectPtySignals()
     connect(_emulation, &Emulation::lockPtyRequest, _shellProcess, &PtyInterface::lockPty);
     connect(_emulation, &Emulation::useUtf8Request, _shellProcess, &PtyInterface::setUtf8Mode);
     connect(_shellProcess, &PtyInterface::finished, this, &Session::done);
+
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty) {
+        connect(ppty, &PersistentPty::attachSizeAvailable, this,
+                [this, ppty](int rows, int cols) {
+                    if (!_emulation || rows <= 0 || cols <= 0)
+                        return;
+
+                    // Attach/replay can leave tracking views anchored above the
+                    // live prompt until the first real local size is known.
+                    // Fresh local sessions must NOT inherit this behavior.
+                    if (!_hasEstablishedTerminalSize)
+                        _shouldSnapViewsOnInitialSizeEstablish = true;
+
+                    if (ppty->isAwaitingLocalSizeAfterAttach()) {
+                        // Bootstrap: local view has never reported a size, so we have
+                        // no "local cols" to preserve. The emulator has no existing
+                        // content either, so using ATTACH_OK dims directly is safe —
+                        // reflow on empty rows is a no-op. updateTerminalSize() will
+                        // later recompute via the formula once the local view does
+                        // report its real size.
+                        //
+                        // Cap BOTH rows and cols to defend against a misbehaving
+                        // remote reporting absurd values during the brief window
+                        // before the local view reports. We don't have localLines
+                        // or localCols here (that's the definition of "bootstrap"),
+                        // so we can't use the normal qMax(local, cappedRemote)
+                        // pattern — just clamp both dimensions directly. The next
+                        // updateTerminalSize call will correct them via the normal
+                        // formula path once the local view's real dimensions are
+                        // known.
+                        constexpr int MAX_REMOTE_DRIVEN_ROWS = 500;
+                        constexpr int MAX_REMOTE_DRIVEN_COLS = 1000;
+                        const int cappedRows = qMin(static_cast<int>(rows),
+                                                    MAX_REMOTE_DRIVEN_ROWS);
+                        const int cappedCols = qMin(static_cast<int>(cols),
+                                                    MAX_REMOTE_DRIVEN_COLS);
+                        // Capture viewport pin flags BEFORE the resize, then
+                        // snap tracking views back to the live edge AFTER, but
+                        // only if the row count actually changed. This matches
+                        // the pattern used by updateTerminalSize() and
+                        // flushDeferredResize(); without it, growing the image
+                        // here strands tracking views above the live prompt
+                        // and the later effectivePtySizeChanged →
+                        // updateTerminalSize pass sees no size delta, so it
+                        // never re-pins the view.
+                        const int previousEmulationLines =
+                            _emulation->imageSize().height();
+                        const QList<bool> wasAtEnd = captureViewsAtEndOfOutput();
+                        _emulation->setImageSize(cappedRows, cappedCols);
+                        if (_emulation->imageSize().height() != previousEmulationLines)
+                            snapTrackingViewsToBottomByFlags(wasAtEnd);
+                        return;
+                    }
+
+                    // Normal path: grow rows to accommodate the daemon's current PTY
+                    // size, but KEEP COLUMNS AT LOCAL WIDTH. This lets replay process
+                    // absolute CUP sequences (e.g. p10k's \e[40;1H) without clamping,
+                    // while avoiding the destructive column reflow in
+                    // Screen::resizeImage. Note that we do NOT gate on _remoteOwnsSize
+                    // here: ownership is learned from MSG_SESSION_CONTROL_STATUS which
+                    // arrives AFTER replay, so at this moment we don't yet know the
+                    // session is remote-owned — but if the daemon reports PTY rows
+                    // larger than our local view, someone is driving them bigger
+                    // and we must grow to accommodate the upcoming replay.
+                    const QSize local = _shellProcess->windowSize();  // (cols, rows)
+                    const int localRows = local.height();
+                    const int localCols = local.width();
+                    const int targetRows = effectiveEmulationLines(localRows);
+                    const bool newRemoteInflated = targetRows > localRows;
+                    const QSize target(localCols, targetRows);
+                    if (_emulation->imageSize() != target) {
+                        // Same viewport re-pin pattern as the bootstrap branch
+                        // above. Required because this lambda is the earliest
+                        // point where the attach path can grow the emulator to
+                        // the remote PTY's row count — if we let it happen
+                        // without re-pinning, the follow-up
+                        // effectivePtySizeChanged → updateTerminalSize pass
+                        // sees no delta and skips snapTrackingViewsToBottomByFlags.
+                        const int previousEmulationLines =
+                            _emulation->imageSize().height();
+                        const bool shouldRepin =
+                            shouldRepinTrackingViewsAfterResize(_remoteInflatedEmulationActive,
+                                                                newRemoteInflated);
+                        const QList<bool> wasAtEnd = shouldRepin
+                            ? captureViewsAtEndOfOutput()
+                            : QList<bool>();
+                        _emulation->setImageSize(targetRows, localCols);
+                        if (shouldRepin &&
+                            _emulation->imageSize().height() != previousEmulationLines)
+                            snapTrackingViewsToBottomByFlags(wasAtEnd);
+                    }
+                    _remoteInflatedEmulationActive = newRemoteInflated;
+                });
+        connect(ppty, &PersistentPty::sessionIdChanged,
+                this, &Session::sessionIdChanged);
+        connect(ppty, &PersistentPty::sessionReattached,
+                this, &Session::sessionReattached);
+        connect(ppty, &PersistentPty::fontDataRequested,
+                this, &Session::fontDataRequested);
+        connect(ppty, &PersistentPty::remoteControlChanged,
+                this, &Session::remoteControlChanged);
+        // Suppress primary-screen HistoryScroll growth during MSG_REPLAY_DATA
+        // replay. The daemon's byte ring contains interleaved
+        // \e[?1049h/\e[?1049l from TUI cycles (Claude CLI, vim, etc.); without
+        // suppression, alt-screen content scatters into primary HistoryScroll
+        // and accumulates duplicate copies after each reconnect. Cleared on
+        // replayEnded — including the edge cases where PersistentPty force-
+        // clears it from _onDaemonDisconnected / _onReconnectFailed if a
+        // socket drop interrupts replay before MSG_REPLAY_END arrives.
+        //
+        // Conditional gating: only suppress if HistoryScroll already carries
+        // content. Two cases at MSG_ATTACH_OK time:
+        //   (a) Empty primary history => fresh Mac launch with no .enc cells
+        //       restored (or .enc restore failed). Replay bytes are the ONLY
+        //       source of scrollback and MUST populate HistoryScroll normally.
+        //   (b) Primary history already populated => either .enc cells were
+        //       restored via feedRenderedScrollback, or the session was live
+        //       and we're reattaching after a transient disconnect. Replay
+        //       bytes are gap content; suppress to avoid double-deposit on
+        //       top of clean cells.
+        connect(ppty, &PersistentPty::replayBegan, this, [this]() {
+            if (!_emulation)
+                return;
+            const bool suppress = _emulation->primaryHistoryLineCount() > 0;
+            if (suppress)
+                _emulation->setSuppressPrimaryHistoryGrowth(true);
+        });
+        connect(ppty, &PersistentPty::replayEnded, this, [this]() {
+            // Always clear: idempotent if we never set it (case (a) above).
+            if (_emulation)
+                _emulation->setSuppressPrimaryHistoryGrowth(false);
+        });
+
+        // After daemon replay finishes, reassert cursor visibility so TUI
+        // apps that died with \e[?25l don't leave the restored terminal
+        // with an invisible cursor.
+        connect(ppty, &PersistentPty::replayEnded,
+                this, &Session::forceShowCursor);
+        connect(ppty, &PersistentPty::replayEnded,
+                this, &Session::discardReplayTitles);
+        // The daemon sends MSG_CURSOR_VISIBILITY after replay to correct
+        // DECTCEM state; forward it into the emulator.
+        connect(ppty, &PersistentPty::cursorVisibilityFromDaemon,
+                this, &Session::handleCursorVisibility);
+        // Re-run updateTerminalSize whenever the daemon's PTY row tracker
+        // (_remotePtyRows) may have changed in a way that affects the
+        // max(local, remote) formula used by effectiveEmulationLines().
+        connect(ppty, &PersistentPty::effectivePtySizeChanged,
+                this, &Session::updateTerminalSize);
+        // Remote-driven PTY resizes do NOT directly change the local emulator's
+        // image size. The local emulator size is a function of the local view
+        // geometry AND the daemon's current PTY row count, computed in
+        // updateTerminalSize() via effectiveEmulationLines():
+        //
+        //     emulation_rows = max(local_view_rows, _remotePtyRows)  if _remotePtyRows > 0
+        //                      local_view_rows                       otherwise
+        //     emulation_cols = local_view_cols                       always
+        //
+        // The gate is `_remotePtyRows > 0`, NOT `_remoteOwnsSize`. _remotePtyRows is
+        // kept in sync at three sources (handleAttachOk, handleSizeChanged, and
+        // sendResizeAndTrack used by every direct sendResize call site), so for a
+        // solo session it always equals _windowLines and the formula is a no-op.
+        // During the attach window we don't yet know the ownership flag but we DO
+        // know the daemon's PTY size from ATTACH_OK, and replay's absolute CUP
+        // sequences need the rows BEFORE ownership is learned.
+        //
+        // The PTY's _windowLines/_windowCols tracks the local view size independently
+        // so that on remote detach, the existing handleSessionControlStatus() restore
+        // path can put the daemon PTY back at the Mac's current view dimensions.
+        //
+        // Columns are intentionally kept at the local width: changing columns would
+        // trigger destructive scrollback reflow in Screen::resizeImage, and the
+        // PROMPT_SP filter in PersistentPty::handleOutput already handles column
+        // mismatch wrap correctly.
+
+        // Mac-authoritative scrollback: when our HistoryScroll mutates,
+        // forward the change as a delta or snapshot to attached remote
+        // clients via PersistentPty → DaemonClient → daemon fanout.
+        // Direct connection is intentional: emit during the originating
+        // call so the push prefix's applies_after_output_seq is captured
+        // in the same Qt event-loop turn as the bytes that produced the
+        // mutation. Coalescing inside one PTY-read flush is handled
+        // upstream in Emulation::receiveData by the
+        // notifyHistoryChangesIfAny() trailer.
+        connect(this, &Session::historyAppended,
+                ppty, &PersistentPty::onSessionHistoryAppended);
+        connect(this, &Session::historyRebuilt,
+                ppty, &PersistentPty::onSessionHistoryRebuilt);
+    }
 }
 
 WId Session::windowId() const
@@ -165,6 +407,12 @@ WId Session::windowId() const
     // https://bugreports.qt.io/browse/QTBUG-40765
     // https://codereview.qt-project.org/#/c/94880/
     return 0;
+}
+
+bool Session::_isReplayingScrollback() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty && ppty->isReplaying();
 }
 
 void Session::setDarkBackground(bool darkBackground)
@@ -206,6 +454,14 @@ void Session::addView(TerminalDisplay * widget)
 
     if ( _emulation != nullptr ) {
         // connect emulation - view signals and slots
+        connect(widget, &TerminalDisplay::keyPressedSignal, this,
+                [this](QKeyEvent *, bool) {
+                    flushDeferredResize();
+                });
+        connect(widget, &TerminalDisplay::sendStringToEmu, this,
+                [this](const char *) {
+                    flushDeferredResize();
+                });
         connect( widget , &TerminalDisplay::keyPressedSignal, _emulation ,
                  &Emulation::sendKeyEvent);
         connect( widget , SIGNAL(mouseSignal(int,int,int,int)) , _emulation ,
@@ -283,6 +539,9 @@ void Session::removeView(TerminalDisplay * widget)
 
 void Session::run()
 {
+    _shouldSnapViewsOnInitialSizeEstablish = false;
+    _remoteInflatedEmulationActive = false;
+
     // Upon a KPty error, there is no description on what that error was...
     // Check to see if the given program is executable.
 
@@ -386,6 +645,11 @@ void Session::runEmptyPTY()
 
 void Session::setUserTitle( int what, const QString & caption )
 {
+    // Replayed OSC title bytes are historical; suppress them so attention
+    // prefixes ("* claude") restored from scrollback don't bump pane badges.
+    if (_isReplayingScrollback())
+        return;
+
     //set to true if anything is actually changed (eg. old _nameTitle != new _nameTitle )
     bool modified = false;
 
@@ -511,6 +775,11 @@ void Session::monitorTimerDone()
 
 void Session::activityStateSet(int state)
 {
+    if (_isReplayingScrollback() &&
+        (state == NOTIFYBELL || state == NOTIFYACTIVITY || state == NOTIFYSILENCE)) {
+        return;
+    }
+
     if (state==NOTIFYBELL) {
         emit bellRequest(tr("Bell in session '%1'").arg(_nameTitle));
     } else if (state==NOTIFYACTIVITY) {
@@ -537,8 +806,10 @@ void Session::activityStateSet(int state)
     emit stateChanged(state);
 }
 
-void Session::onViewSizeChange(int /*height*/, int /*width*/)
+void Session::onViewSizeChange(int height, int width)
 {
+    Q_UNUSED(height)
+    Q_UNUSED(width)
     // Restart the coalesce timer so rapid consecutive size changes
     // (e.g. StackLayout visibility toggle) only produce one SIGWINCH.
     _resizeTimer->start();
@@ -554,6 +825,8 @@ void Session::updateTerminalSize()
 
     int minLines = -1;
     int minColumns = -1;
+    int fallbackLines = -1;
+    int fallbackColumns = -1;
 
     // minimum number of lines and columns that views require for
     // their size to be taken into consideration ( to avoid problems
@@ -566,6 +839,11 @@ void Session::updateTerminalSize()
     // while offscreen — they get resized when they become visible via itemChange().
     while ( viewIter.hasNext() ) {
         TerminalDisplay * view = viewIter.next();
+        if (view->lines() >= VIEW_LINES_THRESHOLD &&
+                view->columns() >= VIEW_COLUMNS_THRESHOLD) {
+            fallbackLines = (fallbackLines == -1) ? view->lines() : qMin(fallbackLines, view->lines());
+            fallbackColumns = (fallbackColumns == -1) ? view->columns() : qMin(fallbackColumns, view->columns());
+        }
         if ( view->isVisible() &&
                 view->lines() >= VIEW_LINES_THRESHOLD &&
                 view->columns() >= VIEW_COLUMNS_THRESHOLD ) {
@@ -574,11 +852,320 @@ void Session::updateTerminalSize()
         }
     }
 
+    const QSize existingSize = _shellProcess->windowSize();
+    const bool needsInitialSize = existingSize.height() <= 0 || existingSize.width() <= 0;
+    const bool establishingInitialSize = !_hasEstablishedTerminalSize;
+    // Restored background tabs may still be hidden when they attach. If the PTY
+    // does not have a size yet, seed it from the tab's own view instead of waiting
+    // for visibility and accidentally replaying against a 0x0 terminal.
+    if ((minLines <= 0 || minColumns <= 0) && needsInitialSize &&
+            fallbackLines > 0 && fallbackColumns > 0) {
+        minLines = fallbackLines;
+        minColumns = fallbackColumns;
+    }
+
     // backend emulation must have a _terminal of at least 1 column x 1 line in size
     if ( minLines > 0 && minColumns > 0 ) {
-        _emulation->setImageSize( minLines , minColumns );
-        _shellProcess->setWindowSize( minLines , minColumns );
+        if (shouldDeferResizeCommit(minLines, minColumns)) {
+            // PTY row change is deferred; pending raw local rows/cols stored.
+            _deferredShellResize = QSize(minColumns, minLines);
+            setViewResizeFrozen(true);
+
+            // PTY col still syncs immediately if it changed; rows stay deferred.
+            // This also runs _remotePtyCols through sendResizeAndTrack (solo
+            // session path), keeping the tracker's cols fresh.
+            if (minColumns != existingSize.width()) {
+                _shellProcess->setWindowSize(existingSize.height(), minColumns);
+                _hasEstablishedTerminalSize = true;
+            }
+
+            // Emulator: apply the formula AFTER the (possible) PTY-col sync
+            // above, so effectiveEmulationLines reads the freshest tracker
+            // state available. The emulator must NOT defer — if the effective
+            // size differs from current (because cols changed OR because the
+            // effective row count grew under remote ownership), apply it now.
+            const int emulationLines = effectiveEmulationLines(minLines);
+            const bool newRemoteInflated = emulationLines > minLines;
+            const int targetDisplayLines = newRemoteInflated
+                ? emulationLines
+                : _emulation->imageSize().height();
+            const QSize targetEmuSize(minColumns, targetDisplayLines);
+            if (_emulation->imageSize() != targetEmuSize) {
+                const int previousEmulationLines = _emulation->imageSize().height();
+                const bool shouldRepin =
+                    shouldRepinTrackingViewsAfterResize(_remoteInflatedEmulationActive,
+                                                        newRemoteInflated);
+                const QList<bool> wasAtEnd = shouldRepin
+                    ? captureViewsAtEndOfOutput()
+                    : QList<bool>();
+                _emulation->setImageSize(targetDisplayLines, minColumns);
+                if (shouldRepin &&
+                    _emulation->imageSize().height() != previousEmulationLines)
+                    snapTrackingViewsToBottomByFlags(wasAtEnd);
+            }
+            _remoteInflatedEmulationActive = newRemoteInflated;
+        } else {
+            _deferredShellResize = QSize();
+            bool shouldSnapAfterInitialSizeEstablish =
+                _shouldSnapViewsOnInitialSizeEstablish;
+
+            // Step 1: tell the PTY about the new local size. Under the
+            // Mac-authoritative size policy this ALWAYS runs setWindowSize →
+            // sendResizeAndTrack → _remotePtyRows = minLines, whether or not a
+            // remote client is attached (the daemon honors local resizes and
+            // ignores remote ones). The tracker is therefore correct for the
+            // formula evaluation that follows.
+            _shellProcess->setWindowSize(minLines, minColumns);
+
+            // Step 2: compute the formula with the fresh tracker. In steady
+            // state _remotePtyRows tracks the Mac size, so
+            // qMax(minLines, _remotePtyRows) = minLines (no-op). The max()
+            // only grows rows during the transient attach window before the
+            // local size has propagated.
+            const int emulationLines = effectiveEmulationLines(minLines);
+            const bool newRemoteInflated = emulationLines > minLines;
+            const QSize targetEmuSize(minColumns, emulationLines);
+
+            // Step 3: size the emulator.
+            if (_emulation->imageSize() != targetEmuSize) {
+                const int previousEmulationLines = _emulation->imageSize().height();
+                const bool shouldRepin =
+                    shouldRepinTrackingViewsAfterResize(_remoteInflatedEmulationActive,
+                                                        newRemoteInflated);
+                const QList<bool> wasAtEnd = shouldRepin
+                    ? captureViewsAtEndOfOutput()
+                    : QList<bool>();
+                _emulation->setImageSize(emulationLines, minColumns);
+                if (shouldRepin &&
+                    _emulation->imageSize().height() != previousEmulationLines)
+                    snapTrackingViewsToBottomByFlags(wasAtEnd);
+
+                // Fresh local sessions bootstrap the emulator at 40 rows
+                // before the first real widget size arrives. If that first
+                // size is smaller, resizeImageLegacy() preserves the overflow
+                // above the screen as history, which leaves a brand-new
+                // window anchored at the top of a synthetic transcript.
+                // Snap once here so the live prompt lands at the bottom,
+                // but keep later ordinary shrink/grow behavior unchanged.
+                if (establishingInitialSize &&
+                    !_shouldSnapViewsOnInitialSizeEstablish &&
+                    previousEmulationLines > emulationLines)
+                    shouldSnapAfterInitialSizeEstablish = true;
+            }
+            _remoteInflatedEmulationActive = newRemoteInflated;
+
+            _hasEstablishedTerminalSize = true;
+            setViewResizeFrozen(false);
+            if (establishingInitialSize) {
+                // Replay can leave a restored session anchored at the top of the
+                // transcript. Fresh local sessions also need a one-time snap if
+                // the first real size shrinks the bootstrap 40-row emulator and
+                // creates synthetic history above the prompt.
+                if (shouldSnapAfterInitialSizeEstablish)
+                    snapTrackingViewsToBottom();
+                _shouldSnapViewsOnInitialSizeEstablish = false;
+            }
+        }
     }
+}
+
+void Session::flushDeferredResize()
+{
+    if (!_deferredShellResize.isValid())
+        return;
+
+    const int deferredLines = _deferredShellResize.height();
+    const int deferredCols = _deferredShellResize.width();
+
+    // Step 1: update PTY (and tracker via sendResizeAndTrack in solo case).
+    _shellProcess->setWindowSize(deferredLines, deferredCols);
+
+    // Step 2: formula reads the fresh tracker.
+    const int emulationLines = effectiveEmulationLines(deferredLines);
+    const bool newRemoteInflated = emulationLines > deferredLines;
+
+    // Step 3: apply to emulator.
+    const int previousEmulationLines = _emulation->imageSize().height();
+    const bool shouldRepin =
+        shouldRepinTrackingViewsAfterResize(_remoteInflatedEmulationActive,
+                                            newRemoteInflated);
+    const QList<bool> wasAtEnd = shouldRepin
+        ? captureViewsAtEndOfOutput()
+        : QList<bool>();
+    _emulation->setImageSize(emulationLines, deferredCols);
+    if (shouldRepin &&
+        _emulation->imageSize().height() != previousEmulationLines)
+        snapTrackingViewsToBottomByFlags(wasAtEnd);
+    _remoteInflatedEmulationActive = newRemoteInflated;
+
+    _deferredShellResize = QSize();
+    _hasEstablishedTerminalSize = true;
+    setViewResizeFrozen(false);
+}
+
+int Session::effectiveEmulationLines(int localLines) const
+{
+    // Default: emulator rows match the local view's rows.
+    int emulationLines = localLines;
+
+    // Exception: when the daemon's PTY has more rows than the local view,
+    // grow the emulator to max(local, daemon_pty) so the shell's absolute
+    // CUP redraws (e.g. p10k's SIGWINCH handler) don't get clamped to the
+    // local last row and destructively stamp the prompt onto it. Cap at a
+    // sane max to prevent memory exhaustion from a misbehaving peer.
+    //
+    // Note: gated on _remotePtyRows > 0, NOT _remoteOwnsSize. During the
+    // attach window (ATTACH_OK → ... → SESSION_CONTROL_STATUS), we don't
+    // yet know the ownership flag but we DO know the daemon's PTY size,
+    // and replay data arriving in that window uses absolute CUP sequences
+    // that would otherwise clamp.
+    //
+    // For a normal solo local session, _remotePtyRows ends up equal to
+    // the local view rows (set by handleAttachOk from ATTACH_OK or by
+    // sendResizeAndTrack on every local resize), so qMax(localLines,
+    // _remotePtyRows) is a no-op.
+    //
+    // Row cap: the cap only bounds the REMOTE contribution, not the final
+    // result. A legitimate local view taller than MAX_REMOTE_DRIVEN_ROWS
+    // must not be clamped — the cap exists to defend against a misbehaving
+    // remote reporting absurd values (e.g. 10000 rows), NOT to impose an
+    // upper bound on the Mac's own window. Applying qMin to the final
+    // max() result would shrink legitimate tall local windows below their
+    // real size in solo sessions where _remotePtyRows equals localLines.
+    constexpr int MAX_REMOTE_DRIVEN_ROWS = 500;
+    if (auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess)) {
+        if (ppty->remotePtyRows() > 0) {
+            const int cappedRemote = qMin(ppty->remotePtyRows(),
+                                          MAX_REMOTE_DRIVEN_ROWS);
+            emulationLines = qMax(localLines, cappedRemote);
+        }
+    }
+    return emulationLines;
+}
+
+bool Session::shouldRepinTrackingViewsAfterResize(bool hadRemoteInflation,
+                                                  bool hasRemoteInflation) const
+{
+    // Only force a live-edge snap when the emulator is transitioning into or
+    // out of a height that is larger than the local view because of remote
+    // PTY rows. This avoids treating the emulator's built-in default size
+    // (40 rows before the first real local size arrives) as a remote-driven
+    // inflation and also preserves the old viewport behavior for plain local
+    // deferred resizes.
+    return hadRemoteInflation || hasRemoteInflation;
+}
+
+QList<bool> Session::captureViewsAtEndOfOutput() const
+{
+    // Capture per-view "is at the live edge" flags. The result is a
+    // parallel list to _views; use the returned QList as input to
+    // snapTrackingViewsToBottomByFlags() after the resize. This MUST be
+    // called BEFORE any resize that changes the emulator's row count,
+    // because the resize itself can move tracking views off the live
+    // edge (the viewport's line number is absolute in the buffer, and
+    // grow/shrink shifts where "bottom" is).
+    QList<bool> result;
+    result.reserve(_views.size());
+    for (TerminalDisplay *view : std::as_const(_views)) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        result.append(window && window->atEndOfOutput());
+    }
+    return result;
+}
+
+void Session::snapTrackingViewsToBottomByFlags(const QList<bool> &wasAtEnd)
+{
+    // Re-pin views that were at the live edge before the resize captured
+    // in wasAtEnd. Views that were NOT at the edge (user was scrolled
+    // back reading history) are intentionally left alone — don't yank
+    // the user away from what they're reading.
+    int i = 0;
+    for (TerminalDisplay *view : std::as_const(_views)) {
+        const bool shouldSnap = (i < wasAtEnd.size()) && wasAtEnd[i];
+        ++i;
+        if (!shouldSnap || !view) continue;
+        ScreenWindow *window = view->screenWindow();
+        if (!window || !window->trackOutput()) continue;
+        window->scrollTo(window->lineCount());
+        view->updateImage();
+        view->processFilters();
+    }
+}
+
+void Session::snapTrackingViewsToBottom()
+{
+    for (TerminalDisplay *view : std::as_const(_views)) {
+        if (!view)
+            continue;
+
+        ScreenWindow *window = view->screenWindow();
+        if (!window || !window->trackOutput())
+            continue;
+
+        window->scrollTo(window->lineCount());
+        view->updateImage();
+        view->processFilters();
+    }
+}
+
+bool Session::shouldDeferResizeCommit(int lines, int columns)
+{
+    const QSize requestedSize(columns, lines);
+    if (lines <= 0 || columns <= 0)
+        return false;
+
+    const QSize currentSize = _shellProcess->windowSize();
+    if (!currentSize.isValid())
+        return false;
+
+    if (_emulation->programAlternateScreen())
+        return false;
+
+    const bool sizeChanged = requestedSize != currentSize;
+    const bool rowsChanged = lines != currentSize.height();
+    const int localShellPid = processId();
+    const int fgPid = foregroundProcessId();
+    const bool persistentBackend = dynamic_cast<PersistentPty *>(_shellProcess) != nullptr;
+
+    // The first local size sync after opening or reattaching should apply
+    // immediately. Deferring that initial resize preserves the old PTY row
+    // count on screen and can leave the prompt stranded partway down a new
+    // window before the user has even resized anything.
+    if (!_hasEstablishedTerminalSize)
+        return false;
+
+    if (!sizeChanged)
+        return false;
+
+    if (!rowsChanged)
+        return false;
+
+    if (localShellPid > 0)
+        return localShellPid == fgPid;
+
+    if (persistentBackend && updateForegroundProcessInfo()) {
+        bool ok = false;
+        const QString foregroundName = _foregroundProcessInfo->name(&ok);
+        return ok && isInteractiveShellProcess(foregroundName);
+    }
+
+    if (persistentBackend && _lastKnownForegroundWasInteractiveShell)
+        return true;
+
+    return persistentBackend && _hasEstablishedTerminalSize && fgPid <= 0;
+}
+
+void Session::setViewResizeFrozen(bool frozen)
+{
+    for (TerminalDisplay *view : std::as_const(_views)) {
+        if (view)
+            view->setScreenWindowResizeFrozen(frozen);
+    }
+}
+
+bool Session::shouldDeferResize(int lines, int columns)
+{
+    return shouldDeferResizeCommit(lines, columns);
 }
 
 void Session::refresh()
@@ -618,6 +1205,16 @@ void Session::close()
     }
     else
     {
+        // The program has finished, but a daemon-backed session OUTLIVES it:
+        // crt-sessiond keeps the record and its PTY master for as long as a
+        // client holds the session, and it has no way to know the tab has gone.
+        // Without this the app leaks one phantom session -- and one fd -- per
+        // tab that ended by itself, for as long as it runs, and the daemon's
+        // note collection treats those sessions as live and keeps their notes.
+        // requestClose() sends nothing when there is no session id, so the
+        // local-Pty case is unaffected.
+        if (auto *persistent = dynamic_cast<PersistentPty *>(_shellProcess))
+            persistent->requestClose();
         // terminal process has finished, just close the session
         QTimer::singleShot(1, this, SIGNAL(finished()));
     }
@@ -626,6 +1223,11 @@ void Session::close()
 void Session::sendText(const QString & text) const
 {
     _emulation->sendText(text);
+}
+
+void Session::sendTextSynthetic(const QString & text) const
+{
+    _emulation->sendTextSynthetic(text);
 }
 
 void Session::sendKeyEvent(QKeyEvent* e) const
@@ -1006,6 +1608,32 @@ QString Session::foregroundProcessName()
     return name;
 }
 
+QString Session::foregroundProgram()
+{
+    if (!updateForegroundProcessInfo())
+        return QString();
+    bool ok = false;
+    QString name = _foregroundProcessInfo->name(&ok);
+    if (!ok)
+        return QString();
+    if (name.startsWith(QLatin1Char('-')))          // a login shell: "-zsh"
+        name.remove(0, 1);
+    if (name != QLatin1String("node") && name != QLatin1String("bun") &&
+            name != QLatin1String("deno"))
+        return name;
+    // A script run by its interpreter: the script is the first argument that
+    // is not one of the runner's own flags.
+    const QVector<QString> args = _foregroundProcessInfo->arguments(&ok);
+    if (!ok)
+        return name;
+    for (int i = 1; i < args.size(); ++i) {
+        if (args.at(i).startsWith(QLatin1Char('-')))
+            continue;
+        return QFileInfo(args.at(i)).fileName();
+    }
+    return name;
+}
+
 // Returns a display label for the foreground process.
 // For SSH, parses command-line arguments to return "user@host".
 // For other processes, returns the plain process name.
@@ -1063,15 +1691,40 @@ bool Session::updateForegroundProcessInfo()
     Q_ASSERT(_shellProcess);
 
     const int foregroundPid = _shellProcess->foregroundProcessGroup();
-    if (foregroundPid != _foregroundPid) {
+    const bool pidChanged = (foregroundPid != _foregroundPid);
+    if (pidChanged) {
         delete _foregroundProcessInfo;
         _foregroundProcessInfo = ProcessInfo::newInstance(foregroundPid);
         _foregroundPid = foregroundPid;
     }
 
     if (_foregroundProcessInfo) {
-        _foregroundProcessInfo->update();
-        return _foregroundProcessInfo->isValid();
+        // Time cache: the syscall block below (proc_name + 2x sysctl
+        // KERN_PROCARGS2 + proc_pidinfo) is the expensive part. Skip it when it
+        // ran <500ms ago for the same pid. A pid change forces a fresh read so a
+        // new foreground process never shows stale info; the 500ms TTL bounds
+        // staleness so currentDir() reflects a 'cd' promptly. The cached name /
+        // shell flag below stay valid because the ProcessInfo object is reused.
+        static const qint64 kForegroundInfoTtlMs = 500;
+        const bool cacheValid = !pidChanged
+                && _foregroundInfoTimer.isValid()
+                && _foregroundInfoTimer.elapsed() < kForegroundInfoTtlMs;
+
+        if (!cacheValid) {
+            _foregroundProcessInfo->update();
+            _foregroundInfoTimer.restart();
+        }
+
+        const bool valid = _foregroundProcessInfo->isValid();
+        if (valid) {
+            bool ok = false;
+            const QString name = _foregroundProcessInfo->name(&ok);
+            if (ok) {
+                _lastKnownForegroundProcessName = name;
+                _lastKnownForegroundWasInteractiveShell = isInteractiveShellProcess(name);
+            }
+        }
+        return valid;
     } else {
         return false;
     }
@@ -1120,6 +1773,44 @@ QString Session::daemonSessionId() const
     return QString();
 }
 
+qint64 Session::daemonCreatedAt() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->createdAt() : 0;
+}
+
+void Session::setRestoreCreatedAt(qint64 createdAt)
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty)
+        ppty->setPendingCreatedAt(createdAt);
+}
+
+bool Session::remoteOwnsSize() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->remoteOwnsSize() : false;
+}
+
+bool Session::remoteWatching() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->remoteWatching() : false;
+}
+
+QString Session::remoteControllerName() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->remoteControllerName() : QString();
+}
+
+void Session::restoreSessionControl()
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty)
+        ppty->restoreSessionControl();
+}
+
 int Session::attachToSession(const QString &sessionId)
 {
     auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
@@ -1130,14 +1821,865 @@ int Session::attachToSession(const QString &sessionId)
     if (result < 0)
         return result;
 
-    // Sync terminal size to match current emulation dimensions
-    if (_emulation) {
-        QSize sz = ppty->windowSize();
-        _emulation->setImageSize(sz.height(), sz.width());
-    }
+    // NOTE: do NOT call _emulation->setImageSize() here. PersistentPty::
+    // handleAttachOk() emits attachSizeAvailable BEFORE attachToSession()
+    // returns, and the lambda connected above already applies the
+    // formula-aware resize with pre-capture/post-snap of tracking views
+    // and the MAX_REMOTE_DRIVEN_{ROWS,COLS} caps. A raw setImageSize here
+    // would run outside that machinery, using the daemon's unclamped
+    // remote rows/cols, reintroducing destructive column reflow and
+    // history loss on wider remote sessions and bypassing the caps.
+    // Since attachToSession() returns immediately after ATTACH_OK (not
+    // after replay), a raw call here could also rewind the emulator to
+    // raw daemon geometry before replay finishes.
 
     emit started();
     return 0;
+}
+
+// Magic prefix for cell-format on-disk scrollback. Mirrors the constant in
+// app/scrollbackcrypto.cpp ("CRTPLUS_CELLS_V1") so we don't have to pull the
+// app-side header into qmltermwidget.
+static constexpr int kCellsMagicLen = 16;
+static constexpr char kCellsMagic[kCellsMagicLen] =
+    {'C','R','T','P','L','U','S','_','C','E','L','L','S','_','V','1'};
+
+void Session::feedScrollback(const QByteArray &data, int rows, int cols)
+{
+    if (!_emulation || data.isEmpty())
+        return;
+
+    // A saved size below 2 is not a size. Layouts saved before the app persisted
+    // the emulator's screen size recorded the display's initial, never-notified
+    // 1x1 for every pane whose window had not been activated since launch, and
+    // replaying at 1 column breaks every history row.
+    const bool savedSizeValid = rows > 1 && cols > 1;
+
+    // Cell-format dispatch: a magic prefix means the .enc carries pre-rendered
+    // history rows, not raw VT bytes. Restore them directly into HistoryScroll
+    // so they don't get re-parsed (and re-duplicated) by the fresh emulator.
+    // See feedRenderedScrollback() for the parser.
+    if (data.size() >= kCellsMagicLen
+        && std::memcmp(data.constData(), kCellsMagic, kCellsMagicLen) == 0) {
+        // Set geometry first so HistoryScroll cell widths align with the cells
+        // we're about to inject — restoration is faithful to the captured cols.
+        // Without a usable saved size, the payload's own [4B rows][2B cols]
+        // header says what width the cells were captured at; the height stays
+        // the emulator's current one.
+        if (savedSizeValid) {
+            _emulation->setImageSize(rows, cols);
+        } else if (data.size() >= kCellsMagicLen + 6) {
+            const auto *hdr = reinterpret_cast<const uint8_t *>(data.constData()) + kCellsMagicLen;
+            const int capturedCols = read_u16_le(hdr + 4);
+            const int currentLines = _emulation->imageSize().height();
+            if (capturedCols > 1 && currentLines > 1)
+                _emulation->setImageSize(currentLines, capturedCols);
+        }
+        feedRenderedScrollback(data.mid(kCellsMagicLen));
+        // No emulator replay path means no DA/DSR replies leaked, no pending
+        // title queue, no daemon ring update needed (the ring is owned by the
+        // freshly-CREATEd daemon session that the upcoming start() spawns).
+        return;
+    }
+
+    // -- Legacy byte-stream path (one-time deprecation warning logged below) --
+    static bool legacyWarned = false;
+    if (!legacyWarned) {
+        qWarning() << "Session::feedScrollback: restoring legacy byte-stream .enc; "
+                      "the next save will use the cell format and this warning "
+                      "will not repeat.";
+        legacyWarned = true;
+    }
+
+    // Set geometry before replay so line wrapping matches the original terminal
+    // size. A byte stream does not record its width, so without a usable saved
+    // size the emulator keeps its current one.
+    if (savedSizeValid)
+        _emulation->setImageSize(rows, cols);
+
+    // Toggle replay mode on PersistentPty so any terminal-query replies
+    // generated by the emulator (DA, DSR, etc.) during replay are dropped
+    // instead of being sent to the PTY as fake input. See
+    // docs/da-response-leak-investigation.md.
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty)
+        ppty->beginScrollbackReplay();
+
+    // Feed directly to emulation, bypassing onReceiveBlock() to avoid
+    // _checkForPrompt side effects during scrollback restoration
+    _emulation->receiveData(data.constData(), data.size());
+
+    // Drop debounced OSC title updates queued during replay before clearing
+    // the replay flag — otherwise the timer fires after the guard is gone.
+    if (auto *vt = qobject_cast<Vt102Emulation *>(_emulation))
+        vt->discardPendingTitleUpdates();
+
+    if (ppty)
+        ppty->endScrollbackReplay();
+
+    // Also push into the PersistentPty ring so the next captureScrollback()
+    // includes the restored history. Without this, repeated build-install
+    // cycles lose history one hop at a time because the ring only ever
+    // reflects what the fresh post-restore shell produced.
+    if (ppty) {
+        ppty->feedScrollback(data);
+        // Stash the bytes on PersistentPty so the upcoming start() call
+        // (triggered by QML via startShellProgram()) uses the
+        // MSG_CREATE_WITH_SCROLLBACK variant. This pre-fills the new daemon
+        // session's ring BEFORE the shell's fresh prompt is polled, so any
+        // remote client that attaches afterwards sees the restored history
+        // via send_replay().
+        ppty->setPendingScrollback(data);
+    }
+
+    // If the replay ended with the cursor hidden (e.g. a TUI app sent
+    // \e[?25l and was killed before it could send \e[?25h), explicitly
+    // reassert cursor visibility so the restored terminal isn't left with
+    // an invisible cursor.
+    forceShowCursor();
+}
+
+void Session::forceShowCursor()
+{
+    // Thin wrapper used as a slot for PersistentPty::replayEnded: after the
+    // daemon finishes replaying scrollback, unconditionally show the cursor
+    // in case the replay stream ended mid-TUI with \e[?25l.
+    handleCursorVisibility(true);
+}
+
+void Session::discardReplayTitles()
+{
+    if (auto *vt = qobject_cast<Vt102Emulation *>(_emulation))
+        vt->discardPendingTitleUpdates();
+}
+
+void Session::handleCursorVisibility(bool visible)
+{
+    if (!_emulation)
+        return;
+    // Feed the DECTCEM sequence through the emulator's normal receive path
+    // rather than calling setMode() directly. This keeps _currentModes,
+    // cursorVisibilityChanged() signal emission, and the screen's dirty
+    // tagging in lockstep — a future maintainer tempted to "simplify" this
+    // to a direct setMode() call will reintroduce the bug where the QML
+    // side isn't notified and the cursor stays hidden after restore.
+    const char *seq = visible ? "\x1b[?25h" : "\x1b[?25l";
+    _emulation->receiveData(seq, 6);
+}
+
+QByteArray Session::captureScrollback() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty)
+        return ppty->captureScrollback();
+    return QByteArray();
+}
+
+QByteArray Session::captureScrollbackStatePayload() const
+{
+    Screen *screen = nullptr;
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window && window->screen()) {
+            screen = window->screen();
+            break;
+        }
+    }
+    if (!screen)
+        return QByteArray();
+
+    const int rows = screen->getLines();
+    const int cols = screen->getColumns();
+    if (rows <= 0 || cols <= 0)
+        return QByteArray();
+
+    QByteArray payload(12, Qt::Uninitialized);
+    uint8_t *p = reinterpret_cast<uint8_t *>(payload.data());
+    write_u16_le(p,      static_cast<uint16_t>(qBound(0, screen->getCursorY(), rows - 1)));
+    write_u16_le(p + 2,  static_cast<uint16_t>(qBound(0, screen->getCursorX(), cols - 1)));
+    write_u16_le(p + 4,  static_cast<uint16_t>(qBound(0, screen->topMargin(), rows - 1)));
+    write_u16_le(p + 6,  static_cast<uint16_t>(qBound(0, screen->bottomMargin(), rows - 1)));
+    write_u16_le(p + 8,  static_cast<uint16_t>(rows));
+    write_u16_le(p + 10, static_cast<uint16_t>(cols));
+    return payload;
+}
+
+// ---------------------------------------------------------------------
+// Rendered-scrollback serialization (MSG_PUSH_RENDERED_SCROLLBACK payload)
+// ---------------------------------------------------------------------
+//
+// Pack a CharacterColor into wire format:
+//   [1B kind][N bytes data]
+// kind constants (COLOR_KIND_*) live in protocol.h.
+//
+// Konsole CharacterColor color spaces:
+//   COLOR_SPACE_UNDEFINED -> COLOR_KIND_DEFAULT
+//   COLOR_SPACE_DEFAULT   -> COLOR_KIND_DEFAULT  (default fg/bg cell — palette index 0/1, intensity in _v)
+//   COLOR_SPACE_SYSTEM    -> COLOR_KIND_ANSI    with index = _u + (_v ? 8 : 0)
+//   COLOR_SPACE_256       -> COLOR_KIND_PALETTE with index = _u
+//   COLOR_SPACE_RGB       -> COLOR_KIND_RGB     with R=_u, G=_v, B=_w
+static int writeCharacterColor(uint8_t *dst, const CharacterColor &color)
+{
+    // Reach into private members via an aliased layout: CharacterColor stores
+    // _colorSpace, _u, _v, _w as four consecutive quint8s. We read them by
+    // copying the raw bytes (4 bytes total).
+    quint8 raw[4];
+    static_assert(sizeof(CharacterColor) == 4, "CharacterColor must be 4 bytes");
+    memcpy(raw, &color, 4);
+    quint8 cs = raw[0];
+    quint8 u  = raw[1];
+    quint8 v  = raw[2];
+    quint8 w  = raw[3];
+
+    switch (cs) {
+    case COLOR_SPACE_DEFAULT:
+    case COLOR_SPACE_UNDEFINED:
+        dst[0] = COLOR_KIND_DEFAULT;
+        return 1;
+    case COLOR_SPACE_SYSTEM: {
+        dst[0] = COLOR_KIND_ANSI;
+        dst[1] = static_cast<uint8_t>((u & 0x07) + (v ? 8 : 0));
+        return 2;
+    }
+    case COLOR_SPACE_256:
+        dst[0] = COLOR_KIND_PALETTE;
+        dst[1] = u;
+        return 2;
+    case COLOR_SPACE_RGB:
+        dst[0] = COLOR_KIND_RGB;
+        dst[1] = u;
+        dst[2] = v;
+        dst[3] = w;
+        return 4;
+    default:
+        dst[0] = COLOR_KIND_DEFAULT;
+        return 1;
+    }
+}
+
+// Map Konsole rendition (quint8) -> wire attrs byte (ATTR_* in protocol.h).
+// Konsole stores rendition in 8 bits; RE_STRIKEOUT/RE_CONCEAL/RE_OVERLINE
+// (bits 8/9/10) are unreachable and mapped to 0.
+static uint8_t mapRendition(quint8 rend)
+{
+    uint8_t out = 0;
+    if (rend & RE_BOLD)      out |= ATTR_BOLD;
+    if (rend & RE_ITALIC)    out |= ATTR_ITALIC;
+    if (rend & RE_UNDERLINE) out |= ATTR_UNDERLINE;
+    if (rend & RE_REVERSE)   out |= ATTR_INVERSE;
+    if (rend & RE_BLINK)     out |= ATTR_BLINK;
+    if (rend & RE_FAINT)     out |= ATTR_DIM;
+    return out;
+}
+
+// Resolve a Character to its Unicode codepoint, expanding RE_EXTENDED_CHAR
+// hash refs to the BASE codepoint of the stored sequence (combining marks
+// dropped — the wire format carries one codepoint per cell).
+static uint32_t resolveCodepoint(const Character &c)
+{
+    if (c.rendition & RE_EXTENDED_CHAR) {
+        ushort length = 0;
+        uint *seq = ExtendedCharTable::instance.lookupExtendedChar(c.character, length);
+        if (seq && length > 0)
+            return static_cast<uint32_t>(seq[0]);
+        return static_cast<uint32_t>(' ');
+    }
+    return static_cast<uint32_t>(c.character);
+}
+
+bool Session::isOnAlternateScreen() const
+{
+    return _emulation && _emulation->programAlternateScreen();
+}
+
+QByteArray Session::captureRenderedScrollback(int maxRows) const
+{
+    if (!_emulation)
+        return QByteArray();
+
+    Screen *screen = nullptr;
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window && window->screen()) {
+            screen = window->screen();
+            break;
+        }
+    }
+    // ALTERNATE-SCREEN REDIRECT (fullscreen TUI: Claude's fullscreen mode,
+    // vim, htop...). The loop above takes the view's CURRENT screen, which is
+    // the alternate screen while such a program runs -- and the alternate
+    // screen has no scrollback at all. The session's real history is sitting
+    // untouched on the primary screen underneath.
+    //
+    // That made the capture inconsistent with the rest of this pipeline:
+    // Emulation::notifyHistoryChangesIfAny already documents that "only the
+    // primary screen's HistoryScroll is forwarded to remote clients", and it
+    // raises historyAppended/historyRebuilt off _screen[0] -- but the SNAPSHOT
+    // those signals trigger was reading whichever screen happened to be
+    // current. A capture landing mid-TUI therefore shipped ZERO rows, and
+    // because a SNAPSHOT REPLACES the client's history, it wiped the remote's
+    // scrollback; the next capture on the primary screen restored it and the
+    // one after that wiped it again. Field-measured on a 123-col session
+    // alternating historyRows=0 (alt) / historyRows=8307 (primary) while the
+    // remote client showed roughly one screen and "kept capping". The Mac
+    // itself was unaffected -- it renders the primary screen's history
+    // directly.
+    //
+    // Deliberately gated on the alternate screen: in a default session the
+    // current screen IS _screen[0], so this branch never runs and that path is
+    // byte-for-byte identical to before.
+    if (_emulation->programAlternateScreen()) {
+        if (Screen *primary = _emulation->primaryScreen())
+            screen = primary;
+    }
+
+    if (!screen)
+        return QByteArray();
+
+    const int cols = screen->getColumns();
+
+    // DEGENERATE GEOMETRY GUARD. Captures were running against a screen only ONE
+    // column wide -- an emulator that has not been laid out yet. At that width a
+    // newline scrolls a 1-cell row into history, so a burst of output manufactures
+    // hundreds of blank rows, and a SNAPSHOT then REPLACES the client's history
+    // with them. Measured: rows=118 blank=118 cols=1.
+    //
+    const auto rows = screen->getHistoryRows(maxRows);
+
+    // NOTE: must emit a valid [4B row_count][2B cols] header even when there
+    // are zero rows. Returning an empty QByteArray here causes the daemon to
+    // forward only the [session_id][prefix] portion of the wire frame, which
+    // is shorter than the remote decoder's minimum length check (header + body).
+    // The client would then drop the SNAPSHOT as malformed and silently fall back to
+    // any cached `.enc` bytes — which can contain pre-clear stale content,
+    // resurrecting deleted history on reattach. Always encode the header.
+
+    // Reserve a generous upper bound: header (6B) + per-row overhead (3B) +
+    // per-cell upper bound (4 + 1 + 1 + 1 + 3 + 1 + 3 = 14B).
+    QByteArray out;
+    qsizetype reserve = 6;
+    for (const auto &r : rows) {
+        reserve += 3 + r.first.size() * 14;
+    }
+    out.reserve(reserve);
+
+    // Byte budget: keep the serialized payload safely below the daemon's
+    // MAX_MESSAGE_SIZE (16 MB) so the wrapping envelope + header still fit.
+    // 14 MB leaves ~2 MB margin for protocol overhead.
+    constexpr qsizetype BYTE_BUDGET = 14 * 1024 * 1024;
+
+    auto appendU16 = [&](uint16_t v) {
+        uint8_t buf[2];
+        write_u16_le(buf, v);
+        out.append(reinterpret_cast<const char *>(buf), 2);
+    };
+    auto appendU32 = [&](uint32_t v) {
+        uint8_t buf[4];
+        write_u32_le(buf, v);
+        out.append(reinterpret_cast<const char *>(buf), 4);
+    };
+
+    // Reserve the row_count slot (patched later if we hit the budget).
+    const qsizetype rowCountOffset = out.size();
+    appendU32(static_cast<uint32_t>(rows.size()));
+    appendU16(static_cast<uint16_t>(qBound(0, cols, 65535)));
+
+    // We want the MOST RECENT rows preserved. rows[] is ordered oldest -> newest;
+    // pre-walk from the end, summing per-row serialized sizes, to find the
+    // earliest index whose suffix still fits the budget.
+    const qsizetype headerSize = out.size(); // 6 bytes (row_count + cols)
+    qsizetype budgetRemaining = BYTE_BUDGET - headerSize;
+    int startIndex = rows.size();
+    for (int i = rows.size() - 1; i >= 0; --i) {
+        const qsizetype rowBytes = 3 + static_cast<qsizetype>(rows[i].first.size()) * 14;
+        if (rowBytes > budgetRemaining) {
+            // Edge case: a single row exceeds the remaining budget. If this is
+            // the newest row and we have nothing yet, skip it (drop) and stop —
+            // we cannot include it without busting the budget. Otherwise, stop
+            // here and keep the suffix we have so far.
+            break;
+        }
+        budgetRemaining -= rowBytes;
+        startIndex = i;
+    }
+
+    uint32_t writtenRows = 0;
+    for (int i = startIndex; i < rows.size(); ++i) {
+        const auto &row = rows[i];
+        const QVector<Character> &cells = row.first;
+        const bool wrapped = row.second;
+        appendU16(static_cast<uint16_t>(qBound(0, cells.size(), 65535)));
+        uint8_t flags = wrapped ? 0x01 : 0x00;
+        out.append(static_cast<char>(flags));
+
+        for (int j = 0; j < cells.size(); ++j) {
+            const Character &cell = cells[j];
+
+            const uint32_t codepoint = resolveCodepoint(cell);
+            appendU32(codepoint);
+
+            out.append(static_cast<char>(mapRendition(cell.rendition)));
+
+            // Wide-char detection:
+            //   WIDE_LEADING : konsole_wcwidth(char) == 2
+            //   WIDE_TRAILER : padding cell (character == 0) immediately after a wide
+            uint8_t wflags = 0;
+            if (!(cell.rendition & RE_EXTENDED_CHAR)) {
+                if (cell.character != 0 && konsole_wcwidth(cell.character) == 2)
+                    wflags |= WIDE_LEADING;
+                if (cell.character == 0)
+                    wflags |= WIDE_TRAILER;
+            }
+            out.append(static_cast<char>(wflags));
+
+            uint8_t cbuf[4];
+            int n = writeCharacterColor(cbuf, cell.foregroundColor);
+            out.append(reinterpret_cast<const char *>(cbuf), n);
+            n = writeCharacterColor(cbuf, cell.backgroundColor);
+            out.append(reinterpret_cast<const char *>(cbuf), n);
+        }
+        ++writtenRows;
+    }
+
+    // Patch row_count if we dropped any rows due to the budget.
+    if (writtenRows != static_cast<uint32_t>(rows.size())) {
+        uint8_t buf[4];
+        write_u32_le(buf, writtenRows);
+        std::memcpy(out.data() + rowCountOffset, buf, 4);
+    }
+
+
+    return out;
+}
+
+QByteArray Session::captureActiveScreenSeed(uint64_t epoch,
+                                            uint64_t sequence,
+                                            uint64_t appliesAfterOutputSeq,
+                                            bool blankRemoteOnlyRows) const
+{
+    Screen *screen = nullptr;
+    ScreenWindow *sourceWindow = nullptr;
+    int localViewRows = 0;
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window && window->screen()) {
+            screen = window->screen();
+            sourceWindow = window;
+            localViewRows = view->lines();
+            break;
+        }
+    }
+    if (!screen)
+        return QByteArray();
+
+    // A TerminalDisplay that has not been laid out yet reports a degenerate line
+    // count (observed: 1) — most reliably for the tab just opened, whose view has
+    // no height when the initial attach seed is captured. Sanitise ONCE, here at
+    // the point of read, so that EVERY consumer below sees "unknown" (0) rather
+    // than a plausible-looking 1. Both consumers already gate on `> 0`, and both
+    // destroy the seed when handed a 1: the viewport trim collapses seedRows to a
+    // single row, and the hidden-row blanking wipes every row except the first.
+    // Fixing them one at a time is how the second bug survived the first fix, so
+    // the value itself is corrected at the source instead. No real working
+    // terminal is a few rows tall, so this only ever rejects garbage.
+    // A TerminalDisplay reports a degenerate line count (observed: 1) until it has
+    // been laid out — and a BACKGROUND tab is never laid out, so for those it stays
+    // 1 for the whole life of the tab. Treat an implausible height as "unknown" (0)
+    // so neither consumer below acts on it: the trim would collapse seedRows to a
+    // single row, and the hidden-row blanking would wipe every row but the first.
+    //
+    // No fallback height is available, and that was measured rather than assumed:
+    // ScreenWindow::windowLines() reports 1 in exactly the same cases (it tracks the
+    // same widget), and a per-Session cache of the last plausible value never fills
+    // for a tab whose view is never laid out. Both were tried and both were dead, so
+    // "unknown" is the honest answer — it ships the full screen, untrimmed and
+    // unblanked, which is always safe even if it forgoes the viewport-mirroring
+    // optimisation for background tabs.
+    constexpr int kMinPlausibleViewRows = 4;
+    if (localViewRows < kMinPlausibleViewRows)
+        localViewRows = 0;
+
+    const auto *ppty = dynamic_cast<const PersistentPty *>(_shellProcess);
+    if (!ppty || ppty->sessionId().size() != static_cast<int>(SESSION_ID_LEN))
+        return QByteArray();
+
+    const int rows = screen->getLines();
+    const int cols = screen->getColumns();
+    if (rows <= 0 || cols <= 0)
+        return QByteArray();
+
+    const int activeScreenStart = screen->getHistLines();
+    int firstScreenRow = 0;
+    int seedRows = rows;
+    // Initial remote attach should mirror the Mac's live-edge viewport, not
+    // rows hidden above it by remote/local height mismatch. Otherwise the
+    // remote client displays stale top rows that the Mac view has already
+    // scrolled past.
+    // `localViewRows == 0` means "no laid-out view to mirror" (see the sanitise
+    // above): skip the trim and ship the full screen, which is always correct —
+    // the trim is only an optimisation to hide rows the Mac has scrolled past.
+    if (blankRemoteOnlyRows
+        && !screen->isAlternateScreen()
+        && sourceWindow
+        && sourceWindow->trackOutput()
+        && sourceWindow->atEndOfOutput()
+        && localViewRows > 0
+        && localViewRows < rows) {
+        // Clamp the trim so the seed ALWAYS still covers the Mac's visible
+        // viewport. The ceiling used to be `rows - 1`, which let a large
+        // `currentLine() - activeScreenStart` collapse the seed to a SINGLE row
+        // (firstScreenRow == rows-1 => seedRows == 1). A remote client applying
+        // that 1-row, all-blank seed as its first seed of an attach ends up with
+        // a permanently blank live screen — history present, nothing from the
+        // last user message down, no prompt (field-confirmed on a remote
+        // client: three consecutive attaches, every one `rows=1 allEmpty=1`,
+        // still blank at t+6s, with the Ctrl+L repaint nudge suppressed under
+        // authoritative scrollback so nothing could recover it).
+        //
+        // Dropping rows ABOVE the viewport is the whole intent here; cutting
+        // into the viewport never is. `localViewRows` is in [1, rows-1] inside
+        // this branch, so seedRows lands in [localViewRows, rows].
+        const int maxFirstScreenRow = rows - localViewRows;
+        firstScreenRow = qBound(0, sourceWindow->currentLine() - activeScreenStart,
+                                maxFirstScreenRow);
+        seedRows = rows - firstScreenRow;
+    }
+
+    QVector<Character> image(seedRows * cols);
+    const int firstLine = activeScreenStart + firstScreenRow;
+    screen->getImage(image.data(), image.size(), firstLine, firstLine + seedRows - 1);
+    const bool blankHiddenRows = blankRemoteOnlyRows
+        && !screen->isAlternateScreen()
+        && localViewRows > 0
+        && localViewRows < seedRows;
+    const Character blankCell;
+
+    QByteArray out;
+    out.reserve(static_cast<int>(SESSION_ID_LEN + 8 + 8 + 8 + 2 + 2 + 2 + 2
+                                 + seedRows * (2 + cols * 14)));
+    out.append(ppty->sessionId());
+
+    auto appendU16 = [&](uint16_t v) {
+        uint8_t buf[2];
+        write_u16_le(buf, v);
+        out.append(reinterpret_cast<const char *>(buf), 2);
+    };
+    auto appendU32 = [&](uint32_t v) {
+        uint8_t buf[4];
+        write_u32_le(buf, v);
+        out.append(reinterpret_cast<const char *>(buf), 4);
+    };
+    auto appendU64 = [&](uint64_t v) {
+        uint8_t buf[8];
+        write_u64_le(buf, v);
+        out.append(reinterpret_cast<const char *>(buf), 8);
+    };
+
+    appendU64(epoch);
+    appendU64(sequence);
+    appendU64(appliesAfterOutputSeq);
+    appendU16(static_cast<uint16_t>(qBound(0, seedRows, 65535)));
+    appendU16(static_cast<uint16_t>(qBound(0, cols, 65535)));
+    appendU16(static_cast<uint16_t>(qBound(0, screen->getCursorY() - firstScreenRow, seedRows - 1)));
+    appendU16(static_cast<uint16_t>(qBound(0, screen->getCursorX(), cols - 1)));
+
+    for (int i = 0; i < seedRows; ++i) {
+        appendU16(static_cast<uint16_t>(qBound(0, cols, 65535)));
+        const bool blankRow = blankHiddenRows && i >= localViewRows;
+        for (int j = 0; j < cols; ++j) {
+            const Character &cell = blankRow ? blankCell : image[i * cols + j];
+
+            const uint32_t codepoint = resolveCodepoint(cell);
+            appendU32(codepoint);
+
+            out.append(static_cast<char>(mapRendition(cell.rendition)));
+
+            // Wide-char detection:
+            //   WIDE_LEADING : konsole_wcwidth(char) == 2
+            //   WIDE_TRAILER : padding cell (character == 0) immediately after a wide
+            uint8_t wflags = 0;
+            if (!(cell.rendition & RE_EXTENDED_CHAR)) {
+                if (cell.character != 0 && konsole_wcwidth(cell.character) == 2)
+                    wflags |= WIDE_LEADING;
+                if (cell.character == 0)
+                    wflags |= WIDE_TRAILER;
+            }
+            out.append(static_cast<char>(wflags));
+
+            uint8_t cbuf[4];
+            int n = writeCharacterColor(cbuf, cell.foregroundColor);
+            out.append(reinterpret_cast<const char *>(cbuf), n);
+            n = writeCharacterColor(cbuf, cell.backgroundColor);
+            out.append(reinterpret_cast<const char *>(cbuf), n);
+        }
+    }
+
+    return out;
+}
+
+QByteArray Session::captureAppendedRows(int rowCount) const
+{
+    if (rowCount <= 0)
+        return QByteArray();
+
+    // captureRenderedScrollback(maxRows) already keeps the suffix of the
+    // most recent rows — passing rowCount as maxRows yields exactly the
+    // newly-appended rows when called from a historyAppended() handler
+    // (which fires immediately after the rows are committed).
+    //
+    // The 14 MB byte-budget cap inside captureRenderedScrollback() applies
+    // here too: a delta containing pathologically wide rows that would
+    // exceed the budget gets clipped from the OLDEST end. The caller
+    // (PersistentPty) treats a clipped delta as an over-budget condition
+    // and demotes to a SNAPSHOT before sending.
+    return captureRenderedScrollback(rowCount);
+}
+
+QString Session::getRecentPlainText(int maxLines) const
+{
+    // Extract the terminal's RENDERED conversation as plain UTF-8 text — the
+    // CLEAN text the user actually sees on screen, with all escape codes,
+    // colours and cursor motion already resolved by the emulator. This is used
+    // by the Mac app to build a content fingerprint of a `claude` TUI session
+    // and hand it to the daemon, which matches it against the local Claude
+    // .jsonl transcripts to deterministically pick the right one (the daemon
+    // only has a mangled byte-stream; the app has the rendered grid).
+    //
+    // writeToStream() decodes the CURRENT screen: for a fullscreen claude TUI
+    // that is the ALT screen (histLines==0), so lines [0, getLines()) are the
+    // visible conversation; for a normal shell session it is history followed
+    // by the visible screen, and we take the most recent `maxLines` of that.
+    if (!_emulation)
+        return QString();
+
+    const int total = _emulation->lineCount();
+    if (total <= 0)
+        return QString();
+
+    int from = 0;
+    if (maxLines > 0 && total > maxLines)
+        from = total - maxLines;
+    const int to = total - 1;
+
+    QString text;
+    {
+        QTextStream stream(&text);
+        PlainTextDecoder decoder;
+        // Include trailing whitespace so each grid line is exactly `columns`
+        // wide (matches the clickable-path extraction convention) — the
+        // fingerprint normaliser collapses whitespace anyway, and keeping the
+        // decoder consistent avoids index/grid surprises.
+        decoder.setTrailingWhitespace(true);
+        decoder.begin(&stream);
+        _emulation->writeToStream(&decoder, from, to);
+        decoder.end();
+    }
+    return text;
+}
+
+QByteArray Session::captureRenderedScrollbackForPersist() const
+{
+    // High row cap for on-disk persistence — captureRenderedScrollback's
+    // own 14 MB byte budget is the actual limiter, this is just a safe
+    // upper bound on row count for the loop.
+    QByteArray cells = captureRenderedScrollback(/*maxRows=*/200000);
+    if (cells.isEmpty())
+        return QByteArray();
+
+    QByteArray out;
+    out.reserve(kCellsMagicLen + cells.size());
+    out.append(kCellsMagic, kCellsMagicLen);
+    out.append(cells);
+    return out;
+}
+
+void Session::feedRenderedScrollback(const QByteArray &cellPayload)
+{
+    if (!_emulation)
+        return;
+    if (cellPayload.size() < 6) {
+        qWarning() << "Session::feedRenderedScrollback: payload too short ("
+                   << cellPayload.size() << ")";
+        return;
+    }
+
+    Screen *screen = nullptr;
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window && window->screen()) {
+            screen = window->screen();
+            break;
+        }
+    }
+    if (!screen) {
+        qWarning() << "Session::feedRenderedScrollback: no Screen available";
+        return;
+    }
+
+    const uint8_t *p = reinterpret_cast<const uint8_t *>(cellPayload.constData());
+    const qsizetype total = cellPayload.size();
+
+    const uint32_t rowCount = read_u32_le(p);
+    const uint16_t capturedCols = read_u16_le(p + 4);
+    qsizetype offset = 6;
+
+    int restoredRows = 0;
+    int restoredCells = 0;
+
+    for (uint32_t r = 0; r < rowCount; ++r) {
+        if (offset + 3 > total) {
+            qWarning() << "Session::feedRenderedScrollback: truncated row header at row" << r;
+            break;
+        }
+        const uint16_t cellCount = read_u16_le(p + offset);
+        const uint8_t flags = p[offset + 2];
+        const bool wrapped = (flags & 0x01) != 0;
+        offset += 3;
+
+        QVector<Character> cells;
+        cells.reserve(cellCount);
+
+        bool truncated = false;
+        for (uint16_t c = 0; c < cellCount; ++c) {
+            // Min cell footprint: 4 (codepoint) + 1 (attrs) + 1 (wide) + 1 + 1 = 8B
+            if (offset + 8 > total) {
+                qWarning() << "Session::feedRenderedScrollback: truncated cell on row" << r;
+                truncated = true;
+                break;
+            }
+            const uint32_t codepoint = read_u32_le(p + offset);
+            const uint8_t attrs = p[offset + 4];
+            const uint8_t wflags = p[offset + 5];
+            offset += 6;
+
+            // Foreground.
+            const uint8_t fgKind = p[offset++];
+            CharacterColor fg;
+            switch (fgKind) {
+            case COLOR_KIND_DEFAULT:
+                fg = CharacterColor(COLOR_SPACE_DEFAULT, DEFAULT_FORE_COLOR);
+                break;
+            case COLOR_KIND_ANSI: {
+                if (offset + 1 > total) { truncated = true; break; }
+                const uint8_t idx = p[offset++];
+                // ANSI 0..15: low 3 bits index, bit 3 is the "intense" flag
+                // mapped to COLOR_SPACE_SYSTEM via the ((bright<<3) | base) encoding.
+                fg = CharacterColor(COLOR_SPACE_SYSTEM,
+                                    (idx & 0x07) | ((idx & 0x08) ? 0x08 : 0));
+                break;
+            }
+            case COLOR_KIND_PALETTE: {
+                if (offset + 1 > total) { truncated = true; break; }
+                fg = CharacterColor(COLOR_SPACE_256, p[offset++]);
+                break;
+            }
+            case COLOR_KIND_RGB: {
+                if (offset + 3 > total) { truncated = true; break; }
+                const int rgb = (int(p[offset]) << 16)
+                              | (int(p[offset + 1]) << 8)
+                              | int(p[offset + 2]);
+                offset += 3;
+                fg = CharacterColor(COLOR_SPACE_RGB, rgb);
+                break;
+            }
+            default:
+                qWarning() << "Session::feedRenderedScrollback: unknown fg kind" << fgKind;
+                truncated = true;
+                break;
+            }
+            if (truncated) break;
+
+            // Background.
+            if (offset + 1 > total) { truncated = true; break; }
+            const uint8_t bgKind = p[offset++];
+            CharacterColor bg;
+            switch (bgKind) {
+            case COLOR_KIND_DEFAULT:
+                bg = CharacterColor(COLOR_SPACE_DEFAULT, DEFAULT_BACK_COLOR);
+                break;
+            case COLOR_KIND_ANSI: {
+                if (offset + 1 > total) { truncated = true; break; }
+                const uint8_t idx = p[offset++];
+                bg = CharacterColor(COLOR_SPACE_SYSTEM,
+                                    (idx & 0x07) | ((idx & 0x08) ? 0x08 : 0));
+                break;
+            }
+            case COLOR_KIND_PALETTE: {
+                if (offset + 1 > total) { truncated = true; break; }
+                bg = CharacterColor(COLOR_SPACE_256, p[offset++]);
+                break;
+            }
+            case COLOR_KIND_RGB: {
+                if (offset + 3 > total) { truncated = true; break; }
+                const int rgb = (int(p[offset]) << 16)
+                              | (int(p[offset + 1]) << 8)
+                              | int(p[offset + 2]);
+                offset += 3;
+                bg = CharacterColor(COLOR_SPACE_RGB, rgb);
+                break;
+            }
+            default:
+                qWarning() << "Session::feedRenderedScrollback: unknown bg kind" << bgKind;
+                truncated = true;
+                break;
+            }
+            if (truncated) break;
+
+            // Map wire attrs -> Konsole rendition bits (inverse of mapRendition()).
+            quint8 rend = 0;
+            if (attrs & ATTR_BOLD)      rend |= RE_BOLD;
+            if (attrs & ATTR_ITALIC)    rend |= RE_ITALIC;
+            if (attrs & ATTR_UNDERLINE) rend |= RE_UNDERLINE;
+            if (attrs & ATTR_INVERSE)   rend |= RE_REVERSE;
+            if (attrs & ATTR_BLINK)     rend |= RE_BLINK;
+            if (attrs & ATTR_DIM)       rend |= RE_FAINT;
+            // ATTR_STRIKETHROUGH / ATTR_HIDDEN — no Konsole bit available.
+
+            // Wide trailers carry codepoint=0; the emulator stores them as
+            // character==0 too, so this round-trips unchanged. Drop the
+            // wflags byte itself: WIDE_LEADING is implied by konsole_wcwidth()
+            // when the next renderer asks, and WIDE_TRAILER is implied by the
+            // following 0-codepoint cell.
+            Q_UNUSED(wflags);
+
+            const quint16 ch = static_cast<quint16>(codepoint <= 0xFFFF ? codepoint : '?');
+            cells.append(Character(ch, fg, bg, rend));
+            ++restoredCells;
+        }
+
+        if (truncated)
+            break;
+
+        screen->appendHistoricalCells(cells, wrapped);
+        ++restoredRows;
+    }
+
+    qWarning() << "Session::feedRenderedScrollback: restored"
+               << restoredRows << "rows /" << restoredCells
+               << "cells (capturedCols=" << capturedCols << ")";
+
+    // Refresh attached views so the new HistoryScroll rows show up in the
+    // scrollbar / scrollback viewport. notifyOutputChanged is the standard
+    // pull-from-screen entry point used by Emulation::showBulk on bulk
+    // timers; calling it here is the equivalent for our injected rows.
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window)
+            window->notifyOutputChanged();
+    }
+}
+
+bool Session::scrollbackDirty() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->scrollbackDirty() : false;
+}
+
+void Session::clearScrollbackDirty()
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty)
+        ppty->clearScrollbackDirty();
 }
 
 SessionGroup::SessionGroup()

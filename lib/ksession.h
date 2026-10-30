@@ -24,13 +24,20 @@
 #define KSESSION_H
 
 #include <QObject>
+#include <QStringList>
+#include <QSet>
+#include <QVariantList>
+#include <QVariantMap>
 
 // Konsole
 #include "Session.h"
 
+class QTimer;
+
 namespace Konsole {
 class TerminalDisplay;
 class Session;
+struct AutoAnswerPhrase;
 }
 
 class KSession : public QObject
@@ -42,12 +49,30 @@ class KSession : public QObject
     Q_PROPERTY(QString  shellProgram READ getShellProgram WRITE setShellProgram)
     Q_PROPERTY(QStringList  shellProgramArgs READ getShellProgramArgs WRITE setArgs)
     Q_PROPERTY(QString  history READ getHistory)
+    // Notes. The daemon is authoritative; these mirror its last accepted value
+    // so QML can bind. Writes go through setNote(), never by assigning here --
+    // a blind assignment would skip the revision check.
+    Q_PROPERTY(QString  note READ note NOTIFY noteChanged)
+    Q_PROPERTY(QString  windowNote READ windowNote NOTIFY windowNoteChanged)
+    // The revision each note was last accepted at. An editor must capture this
+    // when it OPENS and hand it back to setNote(), or a push arriving while the
+    // user types would silently license overwriting the newer value.
+    Q_PROPERTY(uint     noteRevision READ noteRevision NOTIFY noteChanged)
+    Q_PROPERTY(uint     windowNoteRevision READ windowNoteRevision NOTIFY windowNoteChanged)
+    Q_PROPERTY(bool     notesSupported READ notesSupported NOTIFY notesSupportedChanged)
+    // Whether `note` and `windowNote` are the daemon's word on this connection,
+    // so that an empty one means none. See noteKnown().
+    Q_PROPERTY(bool     noteKnown READ noteKnown NOTIFY noteKnownChanged)
+    Q_PROPERTY(bool     windowNoteKnown READ windowNoteKnown NOTIFY noteKnownChanged)
     Q_PROPERTY(bool hasActiveProcess READ hasActiveProcess)
     Q_PROPERTY(QString foregroundProcessName READ foregroundProcessName)
     Q_PROPERTY(QString foregroundProcessLabel READ foregroundProcessLabel)
     Q_PROPERTY(QString currentDir READ currentDir)
     Q_PROPERTY(QString sessionId READ sessionId NOTIFY sessionIdChanged)
     Q_PROPERTY(bool persistentSession READ persistentSession WRITE setPersistentSession)
+    Q_PROPERTY(bool remoteOwnsSize READ remoteOwnsSize NOTIFY remoteControlChanged)
+    Q_PROPERTY(bool remoteWatching READ remoteWatching NOTIFY remoteControlChanged)
+    Q_PROPERTY(QString remoteControllerName READ remoteControllerName NOTIFY remoteControlChanged)
 
 public:
     KSession(QObject *parent = 0);
@@ -122,6 +147,15 @@ public:
     QString foregroundProcessLabel();
 
     /**
+     * Returns the terminal's foreground process group: the shell's at its
+     * prompt, else the job it runs. For a session the daemon keeps, the group
+     * the daemon last reported. 0 or less when none is known.
+     */
+    Q_INVOKABLE int foregroundProcessGroup() const;
+
+    bool shouldDeferResize(int lines, int columns);
+
+    /**
      * Returns the current working directory of the process.
      */
     QString currentDir();
@@ -151,6 +185,290 @@ public:
      */
     Q_INVOKABLE void sendTextOnceReady(const QString &text, const QString &promptChars = QString());
 
+    /**
+     * Sends the current color table to the daemon for remote client sync.
+     * Called from QML when the color scheme changes.
+     */
+    Q_INVOKABLE void sendColorScheme(const QColor &fontColor, const QColor &backgroundColor, const QColor &frameColor, qreal chromaColor, qreal brightness, qreal bloom, bool preserveAnsiColors);
+
+    /**
+     * Sends font info to the daemon for remote client sync.
+     * Called from QML when font settings change.
+     */
+    Q_INVOKABLE void sendFontInfo(const QString &fontName, float baseWidth,
+                                  float fontWidth, float lineSpacing,
+                                  bool lowResolutionFont, int pixelSize,
+                                  bool preserveAnsiColors);
+
+    /**
+     * Sends font file data to the daemon for remote client sync.
+     * Called from QML when the font changes so the remote client can register the typeface.
+     */
+    Q_INVOKABLE void sendFontData(const QString &fontName, const QString &fontSource);
+
+    /**
+     * Sends a font hash (name + CRC32) to the daemon for cache-based font sync.
+     * The remote client checks its cache and only requests full data if needed.
+     */
+    Q_INVOKABLE void sendFontHash(const QString &fontName, const QString &fontSource);
+
+    /**
+     * Sends cursor settings to the daemon for remote client sync.
+     * Called from QML when cursor shape, blink, character, or cursor color
+     * settings change.
+     *
+     * The cursor color is appended as an optional, backward-compatible field
+     * at the end of the message (older clients that stop parsing earlier are
+     * unaffected).  When @p cursorColorValid is false, clients should fall back
+     * to drawing the cursor in the default-foreground color.  Only
+     * preserveAnsiColors profiles set a valid cursor color; CRT profiles send
+     * cursorColorValid == false.
+     */
+    Q_INVOKABLE void sendCursorSettings(int cursorShape, bool blinkingCursor,
+                                        const QString &cursorCharacter,
+                                        bool cursorColorValid = false,
+                                        const QColor &cursorColor = QColor());
+
+    /**
+     * Sends runtime cursor visibility (DECTCEM state) to the daemon.
+     * Called when the emulator processes CSI ?25h or CSI ?25l.
+     */
+    Q_INVOKABLE void sendCursorVisibility(bool visible);
+
+    /// Publish this session's runtime state to remote clients: the
+    /// alternate-screen flag (a client that ATTACHES while a fullscreen TUI is
+    /// already running never saw the \e[?1049h and cannot infer it) and the
+    /// attention flag (the Mac holds an unread badge for this session).
+    Q_INVOKABLE void sendSessionRuntimeState();
+
+    /// Set by the UI when this session's unread badge is raised or cleared.
+    /// Publishes only on a CHANGE -- badges increment repeatedly and each
+    /// increment would otherwise become a wire message.
+    ///
+    /// The pane owns the badge and the terminal owns this flag, so every place
+    /// that rebinds a terminal to a different pane must re-assert it or the two
+    /// desynchronise permanently (see SplitPane.qml).
+    Q_INVOKABLE void setAttentionFlagged(bool flagged);
+
+    QString note() const { return m_note; }
+    QString windowNote() const { return m_windowNote; }
+    uint noteRevision() const { return m_noteRevision; }
+    uint windowNoteRevision() const { return m_windowNoteRevision; }
+    bool notesSupported() const;
+    /// False while the daemon has not said, on this connection, what this
+    /// session's note is, or while a note is being migrated onto it: an empty
+    /// note() is then a guess, not "none". True with no session id or no
+    /// connection, where nothing is coming. Any answer to fetchNote() makes
+    /// it known, NOT_FOUND included; so does a migration that gives up.
+    bool noteKnown() const;
+    /// The same for windowNote(). A NOT_FOUND does not make it known: the
+    /// daemon answers that until this session's META names its window, and
+    /// says what the window's note is once one has.
+    bool windowNoteKnown() const;
+
+    /// Replace the note. `expectedRevision` is the revision the DRAFT was based
+    /// on -- pass the value read when the editor opened, not the current
+    /// property, or a push that lands mid-edit would authorise clobbering it.
+    /// A conflicting write is refused and returns via noteRejected() with the
+    /// daemon's current text, so the editor can rebase.
+    /// Returns the REQUEST ID of the write, or 0 when nothing was sent (no
+    /// connection, no capability, or UTF-8 text over NOTE_MAX_BYTES). The caller
+    /// holds the only copy of that text, so it needs both facts: whether it went,
+    /// and which answer will be its own.
+    Q_INVOKABLE uint setNote(bool windowScope, const QString &text, uint expectedRevision);
+    /// Ask for the current value; the answer arrives via noteChanged, or
+    /// windowNoteChanged for the window scope. Neither fires when the value is
+    /// unchanged.
+    Q_INVOKABLE void fetchNote(bool windowScope);
+
+    /// Remove the note outright, for a tab or window being closed for good.
+    /// Not a clear-to-empty: that leaves a tombstone row behind forever.
+    Q_INVOKABLE void deleteNote(bool windowScope);
+
+    /// Copy the SESSION note stored under a previous session id (one id, or the
+    /// comma-separated list from pendingNoteMigrationFrom()) onto this session.
+    /// The source record is kept; idempotent.
+    Q_INVOKABLE void migrateNote(const QString &fromSessionId);
+
+    /// The unconfirmed migration source ids, comma-separated, oldest first, or
+    /// empty. Persisted by the app with its session state: after two storage
+    /// failures this is the only remaining link between a restored session and
+    /// its note, and the saved split tree otherwise records the NEW id, which
+    /// has no record of its own.
+    /// A LIST because an intermediate session can acquire a note of its own:
+    /// A -> B fails, a remote client writes to B, B is then replaced by C.
+    /// Migrating only A would leave B's newer note unreachable.
+    Q_INVOKABLE QString pendingNoteMigrationFrom() const {
+        return m_pendingMigrationFrom.join(QLatin1Char(','));
+    }
+    bool attentionFlagged() const { return m_attentionFlagged; }
+
+    /// `pane` describes this pane for the META pane block: tabId, index,
+    /// count, place, name and autoTitle (see DaemonClient::paneBlock). Returns
+    /// 0 when nothing was sent, 1 when the META went out without the block, 2
+    /// when it went out with it. frameR/G/B: the frame's colour as the app
+    /// draws it, 0-255 each, sent with the block; any of them out of range
+    /// sends none.
+    Q_INVOKABLE int updateSessionMeta(uint32_t windowId, uint16_t tabIndex,
+                                       const QString &customTitle,
+                                       const QString &customWindowTitle,
+                                       const QString &displayTitle = QString(),
+                                       int fgR = 0, int fgG = 0, int fgB = 0,
+                                       int bgR = 0, int bgG = 0, int bgB = 0,
+                                       const QString &windowUuid = QString(),
+                                       const QString &windowFounder = QString(),
+                                       const QVariantMap &pane = QVariantMap(),
+                                       int frameR = -1, int frameG = -1, int frameB = -1);
+
+    Q_INVOKABLE void sendProfileIndex(int index);
+
+    Q_INVOKABLE void sendAutoAnswerPolicy(bool enabled);
+
+    /**
+     * Enables/disables APP-SIDE auto-answer for this session (Phase 2). Set from
+     * QML alongside sendAutoAnswerPolicy(). When enabled, a debounced scan of the
+     * emulator's rendered VISIBLE grid recognizes a live Claude permission box
+     * and, on the bare once-only "Yes" (pointer on option 1, no persistent-grant
+     * token), INJECTS the answer "1" down THIS session's own PTY via the same
+     * input path a user keystroke takes — exactly once per box (fnv1a latch,
+     * re-armed when the box leaves the screen). The structural match is the sole
+     * gate — this path never consults the daemon's is_claude signal. Disabling
+     * immediately stops any further injection (disconnects the trigger, clears
+     * the latch). Independent of the daemon push above (works on the local
+     * emulator even before the session is bound to a daemon uuid). Every
+     * injection is recorded to a durable audit log.
+     */
+    Q_INVOKABLE void setAutoAnswerEnabled(bool enabled);
+
+    /**
+     * Seed THIS session's enabled trigger phrases from the app-wide settings
+     * list's checkbox states (AutoAnswerPhrase::id values). Called once from QML
+     * when the session starts.
+     *
+     * Marks the set as seeded even when the list is EMPTY, so the lazy
+     * built-in seeding in runAutoAnswerScan() can never override a deliberately
+     * empty or user-narrowed set. Without this, a user-added phrase could never
+     * fire: the lazy path only knows the compiled-in ids.
+     */
+    Q_INVOKABLE void setAutoAnswerEnabledPhrases(const QStringList &phraseIds);
+    /// This session's armed phrase ids, sorted -- for echoing the Mac's own seed
+    /// to the daemon so the stored per-session value is real rather than inferred.
+    Q_INVOKABLE QStringList autoAnswerEnabledPhrases() const;
+    /// Echo this session's armed subset to the daemon, so the stored per-session
+    /// value is the real one rather than something each client infers from the
+    /// global list's defaults.
+    Q_INVOKABLE void sendAutoAnswerSessionPhrases(int listVersion);
+
+    /**
+     * Returns whether a remote client currently owns this session's PTY size.
+     */
+    bool remoteOwnsSize() const;
+
+    /**
+     * Returns whether a remote client attached to this session has its app in
+     * the foreground, so the session's output is on someone's screen.
+     */
+    bool remoteWatching() const;
+
+    /**
+     * Returns the device name of the remote controller, or empty string.
+     */
+    QString remoteControllerName() const;
+
+    /**
+     * Sends a session-scoped restore-control request to the daemon,
+     * detaching the remote controller from this session only.
+     */
+    Q_INVOKABLE void restoreSessionControl();
+
+    /**
+     * Forces the underlying PTY size to match the currently visible terminal
+     * display. Used after restoring hidden/background terminal views.
+     */
+    Q_INVOKABLE void syncTerminalSize();
+
+    /**
+     * Asks the foreground process to redraw after a terminal size repair.
+     */
+    Q_INVOKABLE void refresh();
+
+    /**
+     * Returns the terminal's RENDERED conversation as plain UTF-8 text (escape
+     * codes already resolved). Decodes the most recent @p maxLines lines of the
+     * current screen (visible + history, or the alt screen for a fullscreen
+     * TUI). Used to build a content fingerprint of a `claude` session so the
+     * daemon can deterministically match it against the local Claude .jsonl
+     * transcripts. @p maxLines <= 0 returns the whole current screen + history.
+     */
+    Q_INVOKABLE QString getRecentPlainText(int maxLines = 200) const;
+
+    /**
+     * Builds a transcript fingerprint from the rendered conversation and sends
+     * it to the daemon as MSG_TRANSCRIPT_FINGERPRINT for this session. Invoked
+     * by the app in response to the daemon's transcriptFingerprintRequested
+     * signal (on-demand, when a remote client wants an unbound claude session's
+     * transcript). No-op if not a persistent (daemon) session.
+     */
+    Q_INVOKABLE void sendTranscriptFingerprint();
+
+    /**
+     * Captures the raw scrollback buffer from PersistentPty.
+     * Returns empty QByteArray if not using PersistentPty.
+     */
+    Q_INVOKABLE QByteArray captureScrollback() const;
+
+    /**
+     * Captures cell-format scrollback for on-disk persistence (.enc files).
+     * The returned blob includes a 16-byte magic prefix so feedScrollback can
+     * dispatch between cell-format and legacy raw-byte payloads. Replaces
+     * captureScrollback() at the .enc save site so subsequent restarts don't
+     * re-feed bytes through a fresh emulator.
+     */
+    Q_INVOKABLE QByteArray captureRenderedScrollbackForPersist() const;
+
+    /**
+     * Replays raw terminal data through the emulator to restore scrollback.
+     * @param data Raw terminal output bytes.
+     * @param rows Terminal height at time of capture.
+     * @param cols Terminal width at time of capture.
+     */
+    Q_INVOKABLE void feedScrollback(const QByteArray &data, int rows, int cols);
+
+    /**
+     * The emulator's screen size: the geometry rendered scrollback is captured
+     * at, and so the one to persist for replay. Not the display's terminalSize
+     * property -- that only notifies while the pane drives the session size
+     * (window active, tab current), so a window never activated since launch
+     * keeps reporting its initial 1x1. 0 without a session.
+     */
+    Q_INVOKABLE int screenLines() const;
+    Q_INVOKABLE int screenColumns() const;
+
+    /**
+     * Returns true if the scrollback buffer has changed since the last save.
+     */
+    Q_INVOKABLE bool scrollbackDirty() const;
+
+    /**
+     * Clears the scrollback dirty flag after a successful save.
+     */
+    Q_INVOKABLE void clearScrollbackDirty();
+
+    /**
+     * Daemon-reported creation time of this live session (UNIX seconds), or 0
+     * if not yet known / not a persistent session. Persisted by the app so a
+     * restored session keeps its ORIGINAL age across a daemon restart.
+     */
+    Q_INVOKABLE qint64 daemonCreatedAt() const;
+
+    /**
+     * Stage the ORIGINAL creation time (UNIX seconds) to be preserved on the
+     * next restore-recreate (CREATE_WITH_SCROLLBACK). Must be called before
+     * startShellProgram(). No-op for non-persistent sessions; 0 leaves the
+     * daemon to stamp the current time (normal new-session behavior).
+     */
+    Q_INVOKABLE void setRestoreCreatedAt(qint64 createdAt);
+
 signals:
     void started();
     void finished();
@@ -171,6 +489,65 @@ signals:
 
     void sessionIdChanged();
 
+    void fontDataRequested(const QString &fontName);
+
+    void remoteControlChanged();
+    /// This pane's shell was replaced IN PLACE by a new daemon session (the
+    /// crash / daemon-disconnect auto-restart path). The pane survives, so the
+    /// UI must reset any unread badge rather than carry it onto a different
+    /// session.
+    void sessionReplaced();
+    /// The AI tool that owns this tab read it and acknowledged its attention
+    /// (MSG_TAB_READ_ACK_REQ). The pane clears its badge as when the person looks
+    /// at it. Emitted synchronously, so the clear reaches the daemon before the
+    /// answer does.
+    void attentionAcknowledged();
+    void noteChanged();
+    void notesSupportedChanged();
+    void windowNoteChanged();
+    void noteKnownChanged();
+    /// A write this app sent came back refused. `requestId` identifies WHICH
+    /// write, so a caller holding several drafts retires exactly the right one.
+    /// `status` is a NoteStatus and `windowScope` the note it targeted;
+    /// `currentText` is the daemon's value at the time of the refusal (empty for
+    /// a status that carries no value) and `sessionId` the session it belongs
+    /// to, so a caller holding a draft can match it and offer the two side by
+    /// side.
+    void noteRejected(int requestId, int status, bool windowScope,
+                      const QString &currentText, const QString &sessionId);
+    /// A write this app sent was accepted. The counterpart of noteRejected: with
+    /// both, a pending draft always ends -- no timeout has to guess for it.
+    void noteAccepted(int requestId, bool windowScope, const QString &sessionId);
+    /// The connection dropped with these writes unanswered. They will never be
+    /// answered now, so the caller must recover their text.
+    void noteWritesAbandoned(const QVariantList &requestIds);
+    /// Emitted when a migration is finally resolved. `ok` false means every
+    /// attempt failed and pendingNoteMigrationFrom() must be persisted.
+    void noteMigrationFinished(bool ok);
+
+    void profileSelectRequested(int profileIndex, int listVersion);
+
+    void sessionMetaReceived(const QString &customTitle, const QString &customWindowTitle);
+
+    /// A remote client named this session's pane (MSG_PANE_RENAME); empty gives
+    /// it its automatic name back. Emitted only for this session.
+    void paneRenameRequested(const QString &name);
+
+    /// A remote client dragged this session's TAB to `tabIndex`. Emitted only
+    /// for this session; QML moves the whole tab (all panes share a tabIndex).
+    void tabPositionRequested(int tabIndex);
+
+    // Daemon pushed a new auto-answer policy for THIS session (a remote client
+    // toggled it, or the value delivered on attach). Already applied to the
+    // local detector; QML uses this to reflect it in the pane/tab state. NOT a
+    // request to send anything back to the daemon.
+    void autoAnswerPolicyPushed(bool enabled);
+    /// The daemon pushed this session's armed phrase subset (a remote ticked a
+    /// phrase, or the stored value arrived on attach). `listVersion` is the
+    /// global-list version the selection was made against, carried up to QML
+    /// because the authoritative version lives in appSettings.
+    void autoAnswerSessionPhrasesPushed(int listVersion, const QStringList &phraseIds);
+
     void matchFound(int startColumn, int startLine, int endColumn, int endLine);
     void noMatchFound();
 
@@ -182,6 +559,12 @@ signals:
      * @param blinking Whether the cursor should blink.
      */
     void cursorShapeRequest(int shape, bool blinking);
+
+    /**
+     * Emitted when DECTCEM (CSI ?25h / ?25l) changes cursor visibility.
+     * @param visible True if cursor should be shown, false if hidden.
+     */
+    void cursorVisibilityRequest(bool visible);
 
 public slots:
     /*! Set named key binding for given widget
@@ -205,7 +588,7 @@ public slots:
     // Send some text to terminal
     void sendText(QString text);
     // Send some text to terminal
-    void sendKey(int rep, int key, int mod) const;
+    void sendKey(int, int, int) const;
 
     void clearScreen();
 
@@ -220,13 +603,111 @@ private slots:
     Konsole::Session* createSession(QString name);
     void onStateChanged(int state);
 
+    // Debounced scan of the emulator's rendered visible grid for a live Claude
+    // permission box; on a bare-"Yes" match it injects "1" once per box. Runs
+    // AA_SETTLE after output goes quiet. In a tab running one of the other AI
+    // programs it hands over to runAutoAnswerPromptScan instead; in a remote
+    // login (ssh) it does so when no box matched.
+    void runAutoAnswerScan();
+
 private:
+    // Last value the daemon accepted, and the revision it stamped. The revision
+    // is what makes a write conditional rather than last-writer-wins.
+    QString  m_note;
+    QString  m_windowNote;
+    quint32  m_noteRevision = 0;
+    quint32  m_windowNoteRevision = 0;
+    void _sendNoteMigration();
+    void _scheduleNoteMigrationRetry();
+
+    QStringList m_pendingMigrationFrom;
+    // Request ids of migrations still unanswered. Exact, so nothing has to infer
+    // completion from silence.
+    QSet<quint32> m_migrationRequests;
+    int      m_migrationAttempts = 0;
+    QTimer  *m_migrationRetryTimer = nullptr;
+    // Request ids of ordinary note writes still unanswered, so a disconnect can
+    // tell the UI exactly which drafts it is holding.
+    QSet<quint32> m_noteWriteRequests;
+    quint32  m_nextNoteRequestId = 1;
+    quint32  _nextNoteRequestId();
+    // Returns the request id, or 0 when nothing was sent.
+    quint32  _sendNote(quint8 op, bool windowScope, quint32 expectedRev, const QString &text);
+    // Whether the daemon has said, on this connection and for this session id,
+    // what the note and the window's note are (noteKnown, windowNoteKnown);
+    // the request ids of this session's note GETs still unanswered; and the
+    // values last announced through noteKnownChanged.
+    bool m_noteAnswered = false;
+    bool m_windowNoteAnswered = false;
+    QSet<quint32> m_noteFetchRequests;
+    bool m_noteKnownAnnounced = true;
+    bool m_windowNoteKnownAnnounced = true;
+    void _forgetNoteAnswers();
+    void _announceNoteKnown();
+
+    bool m_attentionFlagged = false;
+    /// Last daemon session id we published for, so an IN-PLACE replacement can be
+    /// told apart from a reattach to the same session.
+    QString m_lastPublishedSessionId;
+
     //Konsole::KTerminalDisplay *m_terminalDisplay;
     QString _initialWorkingDirectory;
     QString m_shellProgram;
     QStringList m_shellArgs;
     Konsole::Session *m_session;
     bool _persistentSession = false;
+
+    // --- App-side auto-answer permission-prompt detection + injection (Phase 2) ---
+    bool m_autoAnswerEnabled = false;
+
+    /// PER-SESSION set of enabled trigger phrases, by AutoAnswerPhrase::id.
+    /// Seeded when the session first needs it from the app-wide list (which
+    /// carries each phrase's default), and diverges from then on: toggling a
+    /// phrase here affects THIS session only, while adding or removing a phrase
+    /// app-wide affects every session because the phrase itself exists or does
+    /// not. `m_autoAnswerPhrasesSeeded` distinguishes "not set up yet" from a
+    /// deliberately empty set (every phrase switched off), which must not be
+    /// re-seeded back to the defaults.
+    QSet<QString> m_autoAnswerEnabledPhrases;
+
+    /// Dedupe + rate-limit state for the decline log. The scan runs on every
+    /// 400 ms output debounce, so a box that sits declined would otherwise write
+    /// a record ~2.5x/second; only a CHANGE of reason/box is written, and never
+    /// more than one line per AA_DECLINE_MIN_GAP_MS.
+    QString m_aaLastDeclineKey;
+    qint64  m_aaLastDeclineMs = 0;
+    /// Append one deduped DECLINE record to the auto-answer audit log.
+    void aaDeclineLog(const QString &key, const QString &line);
+    bool m_autoAnswerPhrasesSeeded = false;
+
+    QTimer *m_autoAnswerDebounce = nullptr;
+    QMetaObject::Connection m_autoAnswerConn;   // emulation outputChanged -> debounce
+    quint32 m_aaLatchHash = 0;                  // per-box one-shot latch key (gates injection)
+    bool m_aaLatchActive = false;
+    /// The prompt path's one-shot latch: the option lines of the prompt last
+    /// answered, as read. Empty while no prompt has been answered.
+    QString m_aaLatchSignature;
+    /// Whether m_aaLatchSignature was saved by a Claude Code box's "1" in a
+    /// remote login, rather than by the prompt path's Enter. A box's answer
+    /// keeps the prompt path from answering the same prompt again; boxes after
+    /// it are told apart by m_aaLatchHash, which reads their command too.
+    bool m_aaLatchSignatureFromBox = false;
+    /// How many times a scan has looked again because the foreground program
+    /// was not yet known to be an AI; see runAutoAnswerScan. Reset by output.
+    int m_aaFgRetries = 0;
+
+    /// The Trigger Phrases path for the AI programs other than Claude Code:
+    /// the question on screen is found as the daemon finds one, and an armed
+    /// phrase of `phrases` in it, with the pointer on option 1, is answered
+    /// with Enter -- once per prompt. `aiName` goes in the log lines: the
+    /// program's name, or "remote" in a remote login, where `phrases` are those
+    /// of every AI but Claude Code; there (`remote`) the prompt must also be
+    /// where the cursor is (autoAnswerCursorAtPrompt).
+    void runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> &phrases,
+                                 const QString &aiName, bool remote);
+    // The visible rows as a tool reading the tab gets them, joined by newlines;
+    // the rows themselves and the cursor's row too when asked for.
+    QString aaScreenText(QStringList *rows = nullptr, int *cursorRow = nullptr);
 
 };
 

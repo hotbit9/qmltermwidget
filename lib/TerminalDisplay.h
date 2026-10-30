@@ -28,6 +28,16 @@
 #include <QString>
 #include <QObject>
 #include <QSize>
+#include <QHash>
+
+// C++
+#include <array>
+#include <functional>
+#include <list>
+#include <memory>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 // Konsole
 #include "Filter.h"
@@ -50,6 +60,10 @@ class QGridLayout;
 class QKeyEvent;
 class QTimerEvent;
 class QWidget;
+class QSGNode; // GPU text-rendering scaffold (Phase 1)
+class QSGRectangleNode; // GPU text-rendering scaffold (Phase 1): explicit bg node handle
+class QSGTextNode;      // GPU text-rendering (Phase 2a): per-line glyph-run node
+class QTextLayout;      // GPU text-rendering (Phase 2b): cached shaped layout
 
 //class KMenu;
 
@@ -94,8 +108,13 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(KSession* session         READ getSession      WRITE setSession     NOTIFY sessionChanged          )
    Q_PROPERTY(QFont font                READ getVTFont       WRITE setVTFont      NOTIFY vtFontChanged           )
    Q_PROPERTY(QString colorScheme       READ colorScheme     WRITE setColorScheme NOTIFY colorSchemeChanged      )
+   Q_PROPERTY(bool defaultForegroundColorEnabled READ defaultForegroundColorEnabled WRITE setDefaultForegroundColorEnabled NOTIFY defaultForegroundColorChanged)
+   Q_PROPERTY(QColor defaultForegroundColor READ defaultForegroundColor WRITE setDefaultForegroundColor NOTIFY defaultForegroundColorChanged)
+   Q_PROPERTY(bool keyboardCursorColorEnabled READ keyboardCursorColorEnabled WRITE setKeyboardCursorColorEnabled NOTIFY keyboardCursorColorChanged)
+   Q_PROPERTY(QColor keyboardCursorColor READ keyboardCursorColor WRITE setKeyboardCursorColorQml NOTIFY keyboardCursorColorChanged)
    Q_PROPERTY(QSize terminalSize        READ getTerminalSize                      NOTIFY changedContentSizeSignal)
    Q_PROPERTY(int lineSpacing           READ lineSpacing     WRITE setLineSpacing NOTIFY lineSpacingChanged      )
+   Q_PROPERTY(bool sessionSizeActive    READ sessionSizeActive WRITE setSessionSizeActive NOTIFY sessionSizeActiveChanged)
    Q_PROPERTY(bool terminalUsesMouse    READ getUsesMouse                         NOTIFY usesMouseChanged        )
    Q_PROPERTY(int lines                 READ lines                                NOTIFY changedContentSizeSignal)
    Q_PROPERTY(int columns               READ columns                              NOTIFY changedContentSizeSignal)
@@ -106,6 +125,17 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
 
    Q_PROPERTY(bool enableBold           READ getBoldIntense   WRITE setBoldIntense NOTIFY boldIntenseChanged )
    Q_PROPERTY(bool enableItalic         READ getItalicEnabled WRITE setItalicEnabled NOTIFY italicEnabledChanged )
+   // PER-INSTANCE low-resolution (retro) flag, bound from QML to the profile's
+   // FontManager.lowResolutionFont — the SAME signal that drives the ¼-res
+   // ShaderEffectSource capture (PreprocessedTerminal.qml textureResolutionScale).
+   // Used ONLY to pick the renderer per pane: GPU (distance-field) text is chosen
+   // iff gpuTextEnabled() && !lowResolutionFont, so the GPU path runs only when the
+   // capture is full-res (crisp profiles). Retro profiles (¼-res capture) stay on
+   // the legacy QPainter path, where downscaling the software-rasterized glyphs
+   // gives the intended low-res look. The setter re-triggers updatePaintNode() so a
+   // LIVE profile switch performs the node-family swap. NOT static — each pane has
+   // its own value and may change it at runtime. See updatePaintNode().
+   Q_PROPERTY(bool lowResolutionFont    READ lowResolutionFont WRITE setLowResolutionFont NOTIFY lowResolutionFontChanged )
    Q_PROPERTY(bool fullCursorHeight     READ fullCursorHeight WRITE setFullCursorHeight NOTIFY fullCursorHeightChanged)
    Q_PROPERTY(bool blinkingCursor       READ blinkingCursor   WRITE setBlinkingCursor NOTIFY blinkingCursorStateChanged)
    Q_PROPERTY(int keyboardCursorShape   READ keyboardCursorShapeInt WRITE setKeyboardCursorShapeInt NOTIFY keyboardCursorShapeChanged)
@@ -149,8 +179,6 @@ public:
         /** Show the scroll bar on the right side of the display. */
         ScrollBarRight=2 
     };
-    /** 
-
     /** Sets the background image of the terminal display. */
     void setBackgroundImage(const QString& backgroundImage);
 
@@ -204,6 +232,15 @@ public:
      *      over an area )
      */
     void processFilters();
+
+    /**
+     * If a debounced filter pass is pending (scheduled by updateImage() after
+     * an output flush but not yet run), run it synchronously now and cancel the
+     * timer. Cheap no-op when nothing is pending. Must be called by every code
+     * path that reads hotspots (hover, click, context menu, file-open) so a
+     * consumer never sees stale URL/path hotspots.
+     */
+    void flushPendingFilters();
 
     /**
      * Returns a list of menu actions created by the filters for the content
@@ -320,6 +357,9 @@ public:
 
     void setSize(int cols, int lins);
     void setFixedSize(int cols, int lins);
+    void setScreenWindowResizeFrozen(bool frozen);
+    bool screenWindowResizeFrozen() const { return _screenWindowResizeFrozen; }
+    void applyCurrentScreenWindowSize();
 
     // reimplemented
     QSize sizeHint() const;
@@ -449,6 +489,15 @@ public:
      * Returns true if italic text rendering is allowed.
      */
     bool getItalicEnabled() { return _italicEnabled; }
+
+    /**
+     * Per-instance low-resolution (retro) flag. When true, this pane is captured
+     * at ¼ resolution by its ShaderEffectSource and must render with the legacy
+     * QPainter path; when false (crisp profile) the GPU distance-field text path
+     * is eligible. See the lowResolutionFont Q_PROPERTY and updatePaintNode().
+     */
+    bool lowResolutionFont() const { return _lowResolutionFont; }
+    void setLowResolutionFont(bool value);
 
     /**
      * Sets whether or not the current height and width of the
@@ -631,6 +680,28 @@ public slots:
     QString colorScheme() const;
     QStringList availableColorSchemes();
 
+    // QMLTermWidget: optional override of the default (uncolored) text
+    // foreground color, i.e. color-table index DEFAULT_FORE_COLOR.  Used by
+    // preserveAnsiColors profiles so the profile "Font color" drives plain
+    // text while explicit ANSI/256/truecolor cells keep their real colors.
+    // Whether the override is applied is gated by the *Enabled flag (a QML
+    // `color` is always valid, so the bool decides apply-vs-clear).  When
+    // disabled, the color scheme's foreground (DEFAULT_FORE_COLOR) is restored.
+    // The override is re-applied after every setColorScheme() so a scheme
+    // reload never clobbers it.
+    bool defaultForegroundColorEnabled() const;
+    void setDefaultForegroundColorEnabled(bool enabled);
+    QColor defaultForegroundColor() const;
+    void setDefaultForegroundColor(const QColor &color);
+
+    // QMLTermWidget: QML-friendly setter for the keyboard cursor color.
+    // When enabled, the given color is forced (setKeyboardCursorColor(false,
+    // color)); when disabled, the "use character foreground" behavior is
+    // restored (setKeyboardCursorColor(true, QColor())).
+    bool keyboardCursorColorEnabled() const;
+    void setKeyboardCursorColorEnabled(bool enabled);
+    void setKeyboardCursorColorQml(const QColor &color);
+
     void simulateKeyPress(int key, int modifiers, bool pressed, quint32 nativeScanCode, const QString &text);
     void simulateKeySequence(const QKeySequence &sequence);
     void simulateWheel(int x, int y, int buttons, int modifiers, QPointF angleDelta);
@@ -697,12 +768,16 @@ signals:
     void lineSpacingChanged();
     void availableColorSchemesChanged();
     void colorSchemeChanged();
+    void defaultForegroundColorChanged();
+    void keyboardCursorColorChanged();
     void fullCursorHeightChanged();
     void blinkingCursorStateChanged();
     void boldIntenseChanged();
     void italicEnabledChanged();
+    void lowResolutionFontChanged();
     void keyboardCursorShapeChanged();
     void cursorCharacterChanged();
+    void sessionSizeActiveChanged();
 
 protected:
     bool event( QEvent * ) override;
@@ -753,14 +828,81 @@ protected:
     QVariant inputMethodQuery( Qt::InputMethodQuery query ) const override;
 
     // QMLTermWidget
-    void paint(QPainter * painter);
+    void paint(QPainter * painter) override;
     virtual void geometryChange(const QRectF & newGeometry, const QRectF & oldGeometry) override;
     void inputMethodQuery(QInputMethodQueryEvent *event);
-    void itemChange(ItemChange change, const ItemChangeData & value);
+    void itemChange(ItemChange change, const ItemChangeData & value) override;
+
+    // GPU text-rendering (Phase 2: PER-PROFILE renderer + live node-family swap).
+    //
+    // Branches the scene-graph node build between the legacy software path and the
+    // opt-in GPU (scene-graph) path. The base class QQuickPaintedItem overrides
+    // updatePaintNode() to build/update a QSGPainterNode and does
+    //     QSGPainterNode *node = static_cast<QSGPainterNode *>(oldNode);
+    // with NO type check (also `delete oldNode;` when width()<=0||height()<=0).
+    // Verified against the actual .cpp body, not just private headers:
+    // qtdeclarative v6.10.1, src/quick/items/qquickpainteditem.cpp — the cast is on
+    // the oldNode PARAMETER (not d->node) and is reached only when width>0&&height>0
+    // (the <=0 branch deletes oldNode and returns nullptr first). Our installed Qt
+    // is 6.10.1. We must therefore never hand the framework a node of a different
+    // family than it expects: never pass our GPU QSGNode tree to the base, and
+    // never pass the base's QSGPainterNode into our GPU builder.
+    //
+    // RENDERER IS NOW PER-INSTANCE AND DYNAMIC. The master gpuTextEnabled() flag is
+    // read once per process, but when it is ON the actual renderer is chosen PER
+    // PANE by _useGpuTextNow() (= master AND !_lowResolutionFont). A crisp profile
+    // uses the GPU path; a retro (¼-res-captured) profile uses legacy. _lowResolution
+    // Font is bound from QML to the profile's FontManager.lowResolutionFont, so a
+    // LIVE profile switch on a tab flips the renderer. updatePaintNode() detects a
+    // family change (current _useGpuTextNow() != _gpuModeActive, the family that
+    // built oldNode) and performs the swap SAFELY:
+    //   GPU->legacy : delete our GPU root (frees the whole OwnedByParent subtree),
+    //                 null our typed handles + clear the pooled-line vector, then
+    //                 `return QQuickPaintedItem::updatePaintNode(nullptr, data)` so
+    //                 the base builds a FRESH QSGPainterNode (it never sees our node).
+    //   legacy->GPU : oldNode is the base's QSGPainterNode — delete it, then build
+    //                 our GPU tree from a NULL root (we never hand it to the base).
+    // Either direction starts the new family from scratch, so oldNode's family on
+    // every subsequent frame matches _gpuModeActive — the invariant the unchecked
+    // base cast relies on.
+    //
+    // TODO(UAF): on legacy->GPU we delete the base's painter node, which leaves
+    // QQuickPaintedItem's private d->node DANGLING (it is private; we cannot null
+    // it). SAFE for the current Qt (6.10.1) — the base reads d->node only via the
+    // oldNode parameter we control and overwrites it before reading when it next
+    // builds; releaseResources() merely nulls it; our geometryChange() override does
+    // not invoke the base's node teardown. The residual risk on a future Qt: any
+    // base path that derefs d->node WITHOUT going through our oldNode would touch
+    // freed memory. Re-audit qquickpainteditem.cpp on every Qt bump (see the
+    // matching TODO in updatePaintNode()). The QQuickPaintedItem painter-node texture provider is also
+    // off the active capture path here: kterminal is a ShaderEffectSource sourceItem
+    // (layer.enabled), so QQuickItem's LAYER texture provider captures whatever node
+    // subtree we return — which is exactly why the GPU custom-node tree renders
+    // through the shader pipeline at all.
+    //
+    // Master flag OFF (default): delegate every frame to QQuickPaintedItem::update
+    //   PaintNode() so the existing QImage->texture software renderer is byte-for-byte
+    //   unchanged. ON + retro pane: same legacy delegation. ON + crisp pane: build
+    //   our own QSGNode tree and never call the base implementation.
+    QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
+
+    // GPU text-rendering (Phase 2a). Rebuilds the scene-graph content under
+    // 'root' from the current _image, using walkVisibleRuns() for run assembly
+    // (shared with the legacy drawContents()). Per visible line it builds:
+    //   - background quads (window bg + per-run solid bg) via createRectangleNode()
+    //   - a QSGTextNode (createTextNode()) holding the line's glyph runs, each a
+    //     QTextLayout with the run's font (bold/italic) + char format
+    //     (underline/strikeout) at the run's logical pixel position.
+    // Runs in LOGICAL coordinates; the scene graph rasterizes glyphs at the
+    // render context's device pixel ratio (parity with the legacy QImage path).
+    // Render-thread only (called from updatePaintNode()).
+    void buildGpuNodes(QSGNode *root);
 
 protected slots:
 
     void scrollBarPositionChanged(int value);
+    // Coalesced repaint for a burst of scroll ticks (see _scrollRepaintTimer).
+    void scrollRepaintTimeout();
     void blinkEvent();
     void blinkCursorEvent();
 
@@ -774,6 +916,15 @@ private slots:
     void tripleClickTimeout();  // resets possibleTripleClick
 
 private:
+    void emitCurrentSizeIfActive();
+    void scheduleVisibleRepaint();
+
+    // Reconstructs a URL that was soft-wrapped across multiple terminal lines
+    // (e.g., by programs like Claude CLI that insert real newlines).
+    // Returns the stitched URL if multi-line fragments are found, or the
+    // original hotspot text if it's a single-line URL.
+    QString reconstructMultiLineUrl(Filter::HotSpot* spot) const;
+    QString reconstructUrlFromContinuation(int charLine, int charColumn) const;
 
     // -- Drawing helpers --
 
@@ -786,6 +937,47 @@ private:
     // fragments according to their colors and styles and calls
     // drawTextFragment() to draw the fragments
     void drawContents(QPainter &paint, const QRect &rect);
+
+    // --- Shared cell-walk / run-assembly (legacy + GPU) ---
+    //
+    // One per-style run produced by walkVisibleRuns(). A run is a maximal
+    // horizontal span of cells on a single line that share foreground color,
+    // background color and rendition (the exact break conditions from the
+    // legacy drawContents() loop), expanded into 'text' (with extended/combining
+    // chars resolved). All other run-derived flags the renderers need are
+    // carried here so the cell-walk lives in exactly one place and the legacy
+    // (QPainter) and GPU (scene-graph) consumers differ only in how they draw a
+    // run — never in how runs are formed. Coordinates are in LOGICAL pixels
+    // (same units as _fontWidth/_fontHeight); device-pixel scaling is applied by
+    // the scene graph / painter target, not here (see updatePaintNode()).
+    struct TextRun {
+        int column;                 // starting grid column (x)
+        int line;                   // grid line (y)
+        int length;                 // number of cells the run spans (incl. wide-char trailing cells)
+        std::wstring text;          // resolved code points for the run
+        const Character* style;     // &_image[loc(column,line)] — fg/bg/rendition source
+        bool tooWide;               // legacy "tooWide": advance >= 2*_fontWidth (clamp-draw)
+        bool lineDraw;              // run is VT100 line/box-drawing (affects fixedFont/area calc)
+        LineProperty lineProperty;  // _lineProperties[line] (DECDWL/DECDHL bits) — 2b transform hook
+    };
+
+    // Walks the cell grid covered by 'rect' exactly as drawContents() does
+    // (same clamping, same run-break predicate, same wide-char / extended-char
+    // handling, same double-height line skip) and invokes 'emitRun' once per run.
+    // The text-area geometry for a run is computed by runTextArea() so both
+    // renderers position identically. This is the single source of truth for
+    // run assembly; drawContents() and the GPU builder are thin consumers.
+    // (The callback is NOT named 'emit' — that is Qt's empty signal macro and
+    // would make the call site expand to a no-op unused-value expression.)
+    void walkVisibleRuns(const QRect& rect,
+                         const std::function<void(const TextRun&)>& emitRun) const;
+
+    // Logical-pixel rectangle a run occupies, mirroring calculateTextArea() with
+    // the line-draw fixedFont override folded in (line-draw runs are measured as
+    // non-fixed-font, exactly as the legacy loop did via its temporary _fixedFont
+    // = false). Does NOT apply the DECDWL/DECDHL world transform — that stays in
+    // each consumer (legacy: QPainter world transform; GPU 2b: QSGTransformNode).
+    QRect runTextArea(const TextRun& run) const;
     // draws a section of text, all the text in this section
     // has a common color and style
     void drawTextFragment(QPainter& painter, const QRect& rect,
@@ -875,6 +1067,11 @@ private:
     bool _drawTextTestFlag;         // indicates when text drawing metrics are being tested
     bool _boldIntense;   // Whether intense colors should be rendered with bold font
     bool _italicEnabled; // Whether italic rendition is allowed
+    // PER-INSTANCE retro flag (bound from QML to FontManager.lowResolutionFont).
+    // Selects the renderer family for this pane: GPU text iff !_lowResolutionFont
+    // (and gpuTextEnabled()). May change at runtime on a live profile switch; the
+    // setter calls update() to force the node-family swap in updatePaintNode().
+    bool _lowResolutionFont = false;
     bool _useFBORendering; // Whether to use FramebufferObject (true) or Image (false)
 
     int _leftMargin;    // offset
@@ -895,6 +1092,9 @@ private:
     int _contentWidth;
     int _lastEmittedHeight = 0;  // Track last emitted size to suppress
     int _lastEmittedWidth = 0;   // redundant SIGWINCH on tab switch
+    bool _sessionSizeActive = true;
+    bool _visibleRepaintPending = false;
+    bool _screenWindowResizeFrozen = false;
     Character* _image; // [lines][columns]
                // only the area [usedLines][usedColumns] in the image contains valid data
 
@@ -911,6 +1111,15 @@ private:
     bool _mouseMarks;
     bool _bracketedPasteMode;
     bool _disabledBracketedPasteMode;
+
+    // Last cell (column,line) reported to the program via a buttonless motion
+    // event (xterm mode 1003 / 1002 drag). Mouse-move events arrive at the
+    // pointer device's full sample rate (hundreds/sec, sub-cell deltas); the
+    // terminal protocol only conveys cell granularity, so emitting a motion
+    // report for every pixel-level move floods the PTY with identical
+    // sequences. We coalesce by suppressing motion reports whose cell is
+    // unchanged from the previous one. (-1,-1) means "no motion reported yet".
+    QPoint _lastMouseMoveCell = QPoint(-1, -1);
 
     bool _alternateScreen = false;
 
@@ -948,6 +1157,22 @@ private:
     QTimer* _blinkTimer;  // active when hasBlinker
     QTimer* _blinkCursorTimer;  // active when hasBlinkingCursor
     static std::shared_ptr<QTimer> _hideMouseTimer;
+    // Coalesces the (expensive) filter pass behind output bursts. updateImage()
+    // restarts this single-shot timer on every flush so a burst of N flushes
+    // collapses to ONE processFilters() once output settles. Parented to this,
+    // so it never fires after destruction. flushPendingFilters() forces it to
+    // run early whenever a consumer needs fresh hotspots.
+    QTimer* _filterUpdateTimer;
+
+    // Coalesces rapid SCROLL ticks. scrollBarPositionChanged() always lands the
+    // model at the final position (scrollTo); during a trackpad/wheel fling many
+    // valueChanged() ticks fire per displayed frame, so instead of running a full
+    // updateImage() (diff + reshape) per tick, we restart this 0ms single-shot
+    // timer and run ONE updateImage() once the burst settles. Parented to this,
+    // so it never fires after destruction. Output/keystroke-driven updateImage()
+    // stays immediate; only scroll ticks route through here.
+    QTimer* _scrollRepaintTimer;
+    bool _scrollRepaintPending = false;
 
     //QMenu* _drop;
     QString _dropText;
@@ -988,12 +1213,29 @@ private:
     QString resolveFilePathBoundsAt(int x, int y, int &startLine, int &startCol, int &endLine, int &endCol);
     QString extractPathTextBoundsAt(int x, int y, int &startLine, int &startCol, int &endLine, int &endCol);
 
+    // Apply/clear the default-foreground and keyboard-cursor color overrides
+    // based on their value + enabled flags (see the Q_PROPERTYs above).
+    void applyDefaultForegroundOverride();
+    void applyKeyboardCursorColor();
+
     QTermWidget::KeyboardCursorShape _cursorShape;
     QString _cursorCharacter;
 
     // custom cursor color.  if this is invalid then the foreground
     // color of the character under the cursor is used
     QColor _cursorColor;
+
+    // optional override of the default (uncolored) text foreground color.
+    // _defaultForegroundColor holds the desired color; _defaultForegroundEnabled
+    // gates whether it is applied to color-table index DEFAULT_FORE_COLOR.
+    // re-applied after every setColorScheme() so scheme reloads don't clobber it.
+    QColor _defaultForegroundColor;
+    bool _defaultForegroundEnabled = false;
+
+    // desired keyboard cursor color + enable flag.  _keyboardCursorColorEnabled
+    // gates whether _keyboardCursorColorValue is forced via setKeyboardCursorColor().
+    QColor _keyboardCursorColorValue;
+    bool _keyboardCursorColorEnabled = false;
 
 
     MotionAfterPasting mMotionAfterPasting;
@@ -1024,6 +1266,77 @@ private:
 
     QFont font() const { return m_font; }
 
+    // Per-codepoint horizontal-advance cache. m_font is invariant for an entire
+    // frame, so QFontMetrics(font()).horizontalAdvance(QChar(c)) for a given
+    // codepoint never changes between font mutations. The hot updateImage() /
+    // drawContents() run-break loops query it per cell; caching turns each query
+    // into an array index (ASCII) or a hash lookup, replacing a CoreText/HarfBuzz
+    // font-engine call. For a monospace terminal font the advance does not depend
+    // on rendition (bold/italic) — the run-break logic already splits runs on
+    // rendition change and _fixedFont is gated on equal REPCHAR advances — so
+    // keying purely on the codepoint reproduces today's values exactly.
+    // Invalidated by clearAdvanceCache() whenever m_font changes (fontChange()).
+    int charAdvance(uint c) const
+    {
+        if (c < 128) {
+            int a = _asciiAdvance[c];
+            if (a < 0) {
+                a = QFontMetrics(m_font).horizontalAdvance(QChar(c));
+                _asciiAdvance[c] = a;
+            }
+            return a;
+        }
+        auto it = _advanceCache.constFind(c);
+        if (it != _advanceCache.constEnd())
+            return it.value();
+        const int a = QFontMetrics(m_font).horizontalAdvance(QChar(c));
+        _advanceCache.insert(c, a);
+        return a;
+    }
+    void clearAdvanceCache()
+    {
+        _asciiAdvance.fill(-1);
+        _advanceCache.clear();
+    }
+    // -1 sentinel == "not yet computed". Mutable: charAdvance() is a logically
+    // const lazy memoization called from const-ish hot paths.
+    mutable std::array<int, 128> _asciiAdvance { };  // value-init -> all 0, reset to -1 in ctor/clear
+    mutable QHash<uint, int> _advanceCache;
+
+    // Slack (in logical px) for the run-break "is this glyph the cell width?"
+    // tests. _fontWidth is an INTEGER cell width derived from REPCHAR; on macOS
+    // fontChange() bumps it up by 1px of headroom (PreferFullHinting leaves
+    // fractional advances) — see fontChange(). But charAdvance() returns the
+    // INTEGER-truncated per-glyph advance from QFontMetrics, so for a normal
+    // monospace glyph charAdvance(c) == _fontWidth - 1 after that bump. A strict
+    // `charAdvance(c) < _fontWidth` then reads EVERY ordinary cell as "smallWidth"
+    // and forces a per-cell run break (runs == cell count → no consolidation),
+    // which is purely a rounding artifact, not a real sub-cell glyph. We tolerate
+    // exactly that headroom so ordinary cells merge into one run while genuinely
+    // narrow/wide glyphs (half/full-width forms, etc., which differ by ≥2px) still
+    // break. Set in fontChange() to the headroom actually applied (0 or 1).
+    int _cellAdvanceSlack = 0;
+    // Per-glyph absolute letter spacing (logical px) the GPU text path applies to
+    // its run font so each glyph advances EXACTLY _fontWidth — i.e. it forces the
+    // monospace grid. QTextLayout lays glyphs out at their NATURAL fractional
+    // advance (~_fontWidth-0.6 on macOS); without this correction the glyphs creep
+    // left within a run and accumulate a multi-cell drift by the right edge (the
+    // legacy QPainter path does not drift). Set in fontChange() to
+    // (_fontWidth - representativeNaturalAdvance) so naturalAdvance + spacing ==
+    // _fontWidth per cell. Applied via QFont::AbsoluteSpacing (ADDITIVE — see Qt
+    // docs) on the run font in buildGpuNodes(). 0 when the font happens to be
+    // exactly cell-width. GUI-thread-written in fontChange(), render-thread-read in
+    // buildGpuNodes()/getGpuLayout(); the write side calls update() and the sync
+    // window blocks the GUI thread, so no torn read.
+    qreal _gpuLetterSpacing = 0.0;
+    // True iff 'adv' is meaningfully narrower than the cell (real sub-width glyph,
+    // not the integer-rounding headroom). Used only by run-break predicates.
+    bool advanceIsNarrow(int adv) const { return adv < _fontWidth - _cellAdvanceSlack; }
+    // True iff 'adv' is meaningfully wider than the cell. Used only by run-break
+    // predicates; the separate `tooWide` clamp keys on >= 2*_fontWidth and is
+    // intentionally NOT slack-adjusted.
+    bool advanceIsWide(int adv) const { return adv > _fontWidth + _cellAdvanceSlack; }
+
     const QPalette palette() { return m_palette; }
     void setPalette(const QPalette &p){ m_palette = p; }
 
@@ -1040,6 +1353,8 @@ private:
     KSession* getSession();
 
     QSize getTerminalSize();
+    bool sessionSizeActive() const { return _sessionSizeActive; }
+    void setSessionSizeActive(bool active);
 
     bool getUsesMouse();
 
@@ -1054,6 +1369,151 @@ private:
     bool _drawLineChars;
 
     int _mouseAutohideDelay;
+
+    // --- GPU text-rendering scaffold (Phase 1) ---
+
+    // Process-wide MASTER opt-in for the GPU scene-graph renderer. Read ONCE (the
+    // first time any TerminalDisplay is constructed) from a deterministic marker
+    // file and cached for the lifetime of the process. Default (no file) = legacy
+    // software path for EVERY pane. When ON, the renderer is decided PER PANE by
+    // _useGpuTextNow() (master gate AND not low-res), so crisp profiles use the GPU
+    // path and retro (¼-res) profiles use legacy — and a pane may switch families
+    // at runtime on a live profile change. See updatePaintNode(). See the .cpp for
+    // the exact path and the touch/rm toggle.
+    static bool gpuTextEnabled();
+
+    // PER-INSTANCE renderer decision for THIS pane, evaluated every frame in
+    // updatePaintNode(): true iff the master flag is on AND this pane is NOT
+    // low-resolution (retro). Equivalently: GPU distance-field text is used iff the
+    // ShaderEffectSource captures this pane at full resolution. NOT cached/static —
+    // it tracks _lowResolutionFont, which the profile can flip on a live tab.
+    bool _useGpuTextNow() const { return gpuTextEnabled() && !_lowResolutionFont; }
+
+    // The renderer family that produced the node currently held by the scene graph
+    // for this item (i.e. what oldNode IS on the next updatePaintNode() call):
+    // true  = our GPU QSGNode tree (_gpuRootNode),
+    // false = the base QQuickPaintedItem's QSGPainterNode.
+    // updatePaintNode() compares _useGpuTextNow() against this to detect a family
+    // change and perform the SAFE swap (never handing the base our node, nor a
+    // QSGPainterNode to our GPU builder — the base static_casts oldNode to
+    // QSGPainterNode* unchecked). Initialized to the master-flag-OFF family
+    // (false/legacy); the first frame sets it to whatever family it actually built.
+    // Render-thread-only (touched solely inside updatePaintNode()).
+    bool _gpuModeActive = false;
+
+    // Root of the GPU path's scene-graph subtree. Owned by the scene graph and
+    // touched ONLY inside updatePaintNode() on the render thread. nullptr until
+    // the first GPU-path frame. Unused on the legacy path.
+    QSGNode *_gpuRootNode = nullptr;
+
+    // Explicit, typed handle to the Phase-1 background-fill rect, so the GPU path
+    // never relies on root->firstChild() identity to recover it. firstChild()
+    // would silently mis-cast if Phase 2 ever PREPENDS a child (e.g. a background
+    // image/quad ahead of the fill) — an unchecked downcast to QSGRectangleNode*
+    // on a foreign node type is UB. Keeping the pointer makes the bg node's
+    // identity an explicit invariant instead of a positional assumption.
+    // Owned by the scene graph (child of _gpuRootNode, OwnedByParent); this is a
+    // non-owning cache, valid only on the render thread inside updatePaintNode().
+    // Set back to nullptr whenever _gpuRootNode is (re)created so it can never
+    // dangle across a root rebuild. Unused on the legacy path.
+    QSGRectangleNode *_gpuBackgroundNode = nullptr;
+
+    // --- GPU text-rendering (Phase 2a/2b): per-line content subtree ---
+    //
+    // One per-visible-line container appended under _gpuRootNode AFTER
+    // _gpuBackgroundNode (so the window-bg fill always paints first / behind).
+    // Each container holds that line's background quads and its QSGTextNode glyph
+    // runs. Typed handles (NOT root->childAtIndex/firstChild) so the tree is
+    // recovered explicitly, matching the bg-node invariant.
+    //
+    // NODE REUSE / CLEARING CONTRACT (the fix for the per-frame ghosting+leak):
+    //   QSGNode::removeAllChildNodes() only DETACHES children (markDirty
+    //   DirtyNodeRemoved + parent=nullptr) — it does NOT delete them, even when
+    //   OwnedByParent (verified against qtdeclarative v6.10.1
+    //   qsgnode.cpp::removeAllChildNodes/destroy). The old Phase-2a builder called
+    //   removeAllChildNodes() and rebuilt fresh nodes each frame, which (a) LEAKED
+    //   every per-run text+bg node every frame and (b) relied on detach-drops-it
+    //   batch behavior for correctness. We instead keep explicit POOLS of the
+    //   QSGTextNode / QSGRectangleNode children per line and REUSE them in place:
+    //   each frame we update only the slots we need (geometry/color/layout),
+    //   hide+detach the unused tail WITHOUT leaking (we own the pointers and
+    //   either reuse or delete them), and never orphan a node. This both removes
+    //   the leak and makes "only the current frame's content is in the tree" an
+    //   explicit invariant rather than an emergent one.
+    struct GpuLine {
+        QSGNode*                       container = nullptr; // child of root, OwnedByParent
+        std::vector<QSGRectangleNode*> bgPool;   // reusable per-run bg quads
+        std::vector<QSGTextNode*>      textPool; // reusable per-run glyph nodes
+        int usedBg   = 0;  // # of bgPool entries currently attached (live this frame)
+        int usedText = 0;  // # of textPool entries currently attached (live this frame)
+    };
+    std::vector<GpuLine> _gpuLineNodes;
+
+    // --- Shaped-layout LRU cache (Phase 2b perf) ---
+    //
+    // A SCROLL shifts identical run content (same code points, font, colors,
+    // rendition) to new grid positions: only the node ORIGIN changes, never the
+    // shaped glyph run. QTextLayout shaping (CoreText/HarfBuzz) is the dominant
+    // per-frame sub-cost, so we cache the shaped
+    // QTextLayout keyed by everything that affects shaping/appearance and reuse it
+    // across frames, re-positioning only. Bounded LRU (FIFO eviction by access
+    // order) so memory stays flat under churn. Render-thread-only (built/used
+    // inside buildGpuNodes()); invalidated wholesale on font change.
+    // Key = (code points, rendition). NOT foreground color: we set no
+    // QTextLayout format ranges, so color is applied on the QSGTextNode via
+    // setColor() and does NOT affect the shaped layout. Keying on color alone
+    // would needlessly split the cache for syntax-highlighted output (same word,
+    // many colors → one shaped layout suffices). The run font's style flags are
+    // fully derived from `rendition`, and a font-generation change resets the
+    // whole cache (fontKey), so (text, rendition) uniquely identifies the shape.
+    struct GpuLayoutKey {
+        std::wstring text;
+        quint16      rendition;   // bold/italic/underline/strikeout/overline/etc.
+        bool operator==(const GpuLayoutKey& o) const
+        { return rendition == o.rendition && text == o.text; }
+    };
+    struct GpuLayoutKeyHash {
+        std::size_t operator()(const GpuLayoutKey& k) const noexcept
+        {
+            std::size_t h = std::hash<std::wstring>()(k.text);
+            h ^= std::hash<quint32>()(k.rendition) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+            return h;
+        }
+    };
+    // Each cache entry owns a heap QTextLayout (kept alive because QSGTextNode's
+    // addTextLayout() reads the layout at build time; the node copies the glyph
+    // runs into its own geometry, so the layout can be reused for the NEXT node
+    // immediately after — but we keep it cached for future frames). The order list
+    // gives O(1) LRU eviction.
+    struct GpuLayoutEntry {
+        std::unique_ptr<QTextLayout> layout;
+        qreal ascent = 0;   // cached tl.ascent() so positioning needs no re-query
+        qreal width  = 0;   // cached line natural width (diagnostics / future clamp)
+        std::list<GpuLayoutKey>::iterator lruIt; // position in _gpuLayoutLru (O(1) promote)
+    };
+    std::unordered_map<GpuLayoutKey, GpuLayoutEntry, GpuLayoutKeyHash> _gpuLayoutCache;
+    std::list<GpuLayoutKey> _gpuLayoutLru;            // front = most-recently used
+    static constexpr int GPU_LAYOUT_CACHE_MAX = 2048; // bounded; ~cols*lines worst case
+    // The display font that the cached layouts were shaped with. m_font mutates on
+    // profile/font change; any mismatch invalidates the whole cache (a font swap
+    // re-shapes everything anyway). Compared by key string so we don't depend on
+    // QFont operator== subtleties across rebuilds.
+    QString _gpuLayoutCacheFontKey;
+    // Look up (or shape+insert) the cached layout for a run. Returns a borrowed
+    // pointer valid until the next eviction; the caller must use it before the
+    // next getGpuLayout() that could evict. Render-thread-only.
+    QTextLayout* getGpuLayout(const std::wstring& text, const QFont& font,
+                              quint16 rendition, const QString& fontKey,
+                              qreal& outAscent);
+    void clearGpuLayoutCache();
+
+    // Coalesce the GPU-path imagePainted() into exactly one queued GUI-thread
+    // emission per rendered frame. Set true at the end of each GPU
+    // updatePaintNode(); the queued lambda clears it. Mirrors the legacy paint()
+    // emit so PreprocessedTerminal's activity/burn-in/renderGate cadence is
+    // preserved. Touched on the render thread (set) under the GUI-thread-blocked
+    // sync window and on the GUI thread (clear) — never concurrently.
+    bool _gpuImagePaintedQueued = false;
 
 public:
     static void setTransparencyEnabled(bool enable)

@@ -25,8 +25,10 @@
 #ifndef SESSION_H
 #define SESSION_H
 
+#include <QList>
 #include <QStringList>
 #include <QVariant>
+#include <QElapsedTimer>
 
 #include "PtyInterface.h"
 #include "Emulation.h"
@@ -314,6 +316,9 @@ public:
      * Sends @p text to the current foreground terminal program.
      */
     void sendText(const QString & text) const;
+    /// sendText() without the scroll-to-bottom side effect of a real keypress.
+    /// See Emulation::sendTextSynthetic().
+    void sendTextSynthetic(const QString & text) const;
 
     void sendKeyEvent(QKeyEvent* e) const;
 
@@ -342,9 +347,19 @@ public:
     QString foregroundProcessLabel();
 
     /**
+     * The foreground program as a person would call it: the process name, or,
+     * when that is node, bun or deno, the name of the script it runs (its first
+     * argument that is not a flag), so that a tool installed as a script is
+     * named as the tool. Names the AI command-line program in a tab the way
+     * the daemon does. Empty when there is no foreground process to read.
+     */
+    QString foregroundProgram();
+
+    /**
      * Returns the current working directory of the process.
      */
     QString currentDir();
+    bool shouldDeferResize(int lines, int columns);
 
     /**
      * Returns SSH connection info (host, user, port) if the foreground
@@ -412,6 +427,29 @@ public:
     QString daemonSessionId() const;
 
     /**
+     * Returns the terminal's RENDERED conversation as plain UTF-8 text (escape
+     * codes / colours already resolved by the emulator). Decodes the most
+     * recent @p maxLines lines of the CURRENT screen (history + visible, or the
+     * alt screen for a fullscreen TUI). Used to fingerprint a `claude` session
+     * so the daemon can match it against the local Claude .jsonl transcripts.
+     * @p maxLines <= 0 returns the entire current screen + history.
+     */
+    QString getRecentPlainText(int maxLines) const;
+
+    /**
+     * Returns the daemon-reported creation time (UNIX seconds) of the live
+     * PersistentPty session, or 0 if unknown / not a persistent session.
+     */
+    qint64 daemonCreatedAt() const;
+
+    /**
+     * Stage the ORIGINAL creation time (UNIX seconds) so the next
+     * CREATE_WITH_SCROLLBACK restore-recreate preserves it. Must be called
+     * before run(); no-op for non-persistent sessions.
+     */
+    void setRestoreCreatedAt(qint64 createdAt);
+
+    /**
      * Switches the session's Pty backend before run() is called.
      * Must be called before startShellProgram(). If the session is already
      * running, this has no effect.
@@ -419,10 +457,164 @@ public:
     void setUsePersistentPty(bool persistent);
 
     /**
+     * Returns whether a remote client currently owns this session's PTY size.
+     */
+    bool remoteOwnsSize() const;
+
+    /**
+     * Returns whether a remote client attached to this session has its app in
+     * the foreground -- the session's output is on someone's screen.
+     */
+    bool remoteWatching() const;
+
+    /**
+     * Returns the device name of the remote controller, or empty string.
+     */
+    QString remoteControllerName() const;
+
+    /**
+     * Sends a session-scoped restore-control request to the daemon.
+     */
+    void restoreSessionControl();
+
+    /**
      * Attaches to an existing daemon session by UUID.
      * Returns 0 on success, negative on failure.
      */
     int attachToSession(const QString &sessionId);
+
+    /**
+     * Replays raw terminal data through the emulator to restore scrollback.
+     * Calls _emulation->receiveData() directly, bypassing onReceiveBlock()
+     * to avoid _checkForPrompt side effects.
+     *
+     * @param data Raw terminal output bytes to replay.
+     * @param rows Terminal height at time of capture.
+     * @param cols Terminal width at time of capture.
+     */
+    void feedScrollback(const QByteArray &data, int rows, int cols);
+
+    /**
+     * Forces the terminal cursor visible. Convenience slot for the
+     * PersistentPty::replayEnded signal — corrects the case where replayed
+     * scrollback ended with a hide-cursor (\e[?25l) and no matching show,
+     * e.g. when the previous session died while a TUI app (vim, htop, etc.)
+     * had the cursor hidden. Equivalent to handleCursorVisibility(true).
+     */
+    void forceShowCursor();
+
+    /**
+     * Drops OSC title updates queued on the Vt102Emulation 20ms debounce
+     * timer so historical titles can't fire after the replay guard clears.
+     * Slot for PersistentPty::replayEnded.
+     */
+    void discardReplayTitles();
+
+    /**
+     * Feeds an explicit cursor-visibility state to the emulator via DECTCEM
+     * (\e[?25h / \e[?25l) so an out-of-band daemon notification can correct
+     * the local emulator's cursor state after replay. The sequence is routed
+     * through receiveData() (not setMode()) to keep the emulator's mode
+     * table, signals, and screen dirty tagging consistent.
+     */
+    void handleCursorVisibility(bool visible);
+
+    /**
+     * Captures the current scrollback ring buffer from PersistentPty.
+     * Returns empty QByteArray if not using PersistentPty or buffer is empty.
+     */
+    QByteArray captureScrollback() const;
+
+    /**
+     * Captures the live emulator cursor/scroll-region state used to seed
+     * remote byte-stream scrollback replay.
+     * Payload is six u16 LE fields: row, col, scrollTop, scrollBottom, rows, cols.
+     */
+    QByteArray captureScrollbackStatePayload() const;
+
+    /**
+     * Captures the most recent history rows as a serialized cell grid for
+     * rendered-scrollback forwarding to remote clients. Encoded per the
+     * MSG_PUSH_RENDERED_SCROLLBACK wire format:
+     *   [4B row_count LE][2B cols LE]
+     *   [rows...]   each: [2B cell_count LE][1B flags][cells...]
+     *   [cells...]  each: [4B codepoint LE][1B attrs][1B wide_flags]
+     *                     [1B fg_kind][fg_data][1B bg_kind][bg_data]
+     * Caps at @p maxRows (default kDefaultRenderedScrollbackRows). Returns a valid
+     * 6-byte header [row_count=0][cols] when history is empty so the daemon
+     * forwards a non-empty payload — clients reject sub-header payloads as
+     * malformed and falls back to stale .enc bytes otherwise.
+     */
+    /// True while a fullscreen program holds the ALTERNATE screen. Used to tell a
+    /// genuinely-cleared scrollback apart from a transient empty capture.
+    bool isOnAlternateScreen() const;
+
+    QByteArray captureRenderedScrollback(int maxRows = kDefaultRenderedScrollbackRows) const;
+
+    /**
+     * Captures the active screen as a serialized cell grid for
+     * MSG_ACTIVE_SCREEN_SEED. Encoded as:
+     *   [36B session_id][8B epoch][8B sequence][8B applies_after_output_seq]
+     *   [2B rows][2B cols][2B cursor_row][2B cursor_col]
+     *   [rows...]   each: [2B cell_count][cells...]
+     *   [cells...]  same per-cell encoding as captureRenderedScrollback().
+     * If @p blankRemoteOnlyRows is true, rows below the local Mac view are
+     * serialized as blank cells on the primary screen. This is used for the
+     * initial remote attach seed where remote-inflated hidden rows may still
+     * contain stale primary-screen cells from an earlier geometry.
+     *
+     * Returns empty QByteArray if there is no PersistentPty session id or
+     * no active Screen available.
+     */
+    QByteArray captureActiveScreenSeed(uint64_t epoch,
+                                       uint64_t sequence,
+                                       uint64_t appliesAfterOutputSeq,
+                                       bool blankRemoteOnlyRows = false) const;
+
+    /**
+     * Mac-authoritative scrollback push: serializes only the LAST @p rowCount
+     * rows of the primary screen's HistoryScroll, in the same wire format as
+     * captureRenderedScrollback(). Used by PersistentPty/DaemonClient to send
+     * a DELTA_APPEND push containing the rows committed during one PTY-read
+     * flush. Returns empty when @p rowCount <= 0 or there is no history.
+     *
+     * @p rowCount is the number of rows to ship — typically the rowsAdded
+     * delta reported by Emulation::historyAppended(). The caller is responsible
+     * for clamping rowCount to a reasonable bound; this function does its own
+     * 14 MB byte-budget safety net (inherited from captureRenderedScrollback).
+     */
+    QByteArray captureAppendedRows(int rowCount) const;
+
+    /**
+     * Captures cell-format scrollback for on-disk (.enc) persistence. The
+     * returned blob is the cell payload from captureRenderedScrollback() with
+     * a 16-byte magic prefix ("CRTPLUS_CELLS_V1\0") so feedScrollback() can
+     * dispatch between legacy raw-byte .enc and the new cell format. The
+     * cell row count is uncapped (uses a high cap) so we don't truncate
+     * recently-captured history during save. Returns an empty QByteArray
+     * when there's nothing to save.
+     */
+    QByteArray captureRenderedScrollbackForPersist() const;
+
+    /**
+     * Inject pre-rendered scrollback rows directly into the primary screen's
+     * HistoryScroll. The payload format matches captureRenderedScrollback()
+     * (without the magic prefix). No bytes pass through the emulator; the
+     * cursor / visible screen state is left unchanged. Used by feedScrollback
+     * when the .enc decrypted blob carries the cell magic.
+     */
+    void feedRenderedScrollback(const QByteArray &cellPayload);
+
+    /**
+     * Returns true if the scrollback ring buffer has been written to since
+     * the last clearScrollbackDirty() call.
+     */
+    bool scrollbackDirty() const;
+
+    /**
+     * Clears the scrollback dirty flag after a successful save.
+     */
+    void clearScrollbackDirty();
 
 public slots:
 
@@ -531,8 +723,38 @@ signals:
      */
     void cursorChanged(Emulation::KeyboardCursorShape cursorShape, bool blinkingCursorEnabled);
 
+    /**
+     * Broker for Emulation::cursorVisibilityChanged() signal (DECTCEM)
+     */
+    void cursorVisibilityChanged(bool visible);
+
+    void sessionIdChanged();
+    void sessionReattached();
+
+    void fontDataRequested(const QString &fontName);
+
+    void remoteControlChanged(bool remoteOwns, const QString &deviceName);
+
     void silence();
     void activity();
+
+    /**
+     * Mac-authoritative scrollback: relayed from Emulation::historyAppended.
+     * Fires after a PTY-read flush (or any other batch of receiveChar calls)
+     * when the primary screen's HistoryScroll has grown by @p rowsAdded
+     * rows. PersistentPty connects to it and forwards a DELTA_APPEND push
+     * to the daemon, which fans it out to attached remote clients.
+     */
+    void historyAppended(int rowsAdded, int totalLines);
+
+    /**
+     * Mac-authoritative scrollback: relayed from Emulation::historyRebuilt.
+     * Fires after a non-append HistoryScroll mutation (resize column reflow,
+     * \\e[3J clearHistory, scroll-type swap, or ring-buffer rotation that
+     * dropped the oldest line). PersistentPty bumps its push epoch and
+     * issues a SNAPSHOT in response.
+     */
+    void historyRebuilt();
 
 private slots:
     void done(int exitCode, PtyExitStatus exitStatus);
@@ -548,14 +770,39 @@ private slots:
     //automatically detach views from sessions when view is destroyed
     void viewDestroyed(QObject * view);
 
-private:
-
+    // A slot so KSession::syncTerminalSize() and QTermWidget::syncTerminalSize()
+    // can reach it by name through QMetaObject::invokeMethod: as a plain method
+    // that call found nothing, and the size resync after a restore never ran.
     void updateTerminalSize();
+
+private:
+    void flushDeferredResize();
+    void snapTrackingViewsToBottom();
+    // Computes max(localLines, _remotePtyRows) with _remotePtyRows capped at
+    // MAX_REMOTE_DRIVEN_ROWS. Gated on _remotePtyRows > 0. See the detailed
+    // comment in the implementation.
+    int effectiveEmulationLines(int localLines) const;
+    // Captures per-view "is at the live edge" flags BEFORE a resize that
+    // may change the emulator row count. Use the result with
+    // snapTrackingViewsToBottomByFlags AFTER the resize.
+    QList<bool> captureViewsAtEndOfOutput() const;
+    // Re-pins views that were at the live edge pre-resize. Views that were
+    // scrolled back reading history are intentionally left alone.
+    void snapTrackingViewsToBottomByFlags(const QList<bool> &wasAtEnd);
+    // Returns true only when a resize transitions into or out of a
+    // remote-inflated emulator height. Plain local-only resizes should keep
+    // the existing viewport behavior and must not force a bottom snap.
+    bool shouldRepinTrackingViewsAfterResize(bool hadRemoteInflation,
+                                             bool hasRemoteInflation) const;
+    bool shouldDeferResizeCommit(int lines, int columns);
+    void setViewResizeFrozen(bool frozen);
     bool updateForegroundProcessInfo();
     /** Scans PTY output for shell prompt characters to trigger deferred text sending. */
     void _checkForPrompt(const char *buf, int len);
     /** Reconnects all PtyInterface signals after pty replacement (graceful degradation). */
     void _connectPtySignals();
+    /** True while the PersistentPty is digesting daemon replay or local feedScrollback bytes. */
+    bool _isReplayingScrollback() const;
     WId windowId() const;
 
     int            _uniqueIdentifier;
@@ -608,6 +855,16 @@ private:
 
     ProcessInfo *_foregroundProcessInfo;
     int _foregroundPid;
+    // Throttles the syscall-heavy ProcessInfo::update() (proc_name + 2x sysctl
+    // KERN_PROCARGS2 + proc_pidinfo) on the GUI thread. During streaming the
+    // foreground pid is constant, so the pid-stable early-out in
+    // updateForegroundProcessInfo() does not fire and currentDir()/title polling
+    // would otherwise re-run all 3 syscalls up to ~50x/sec. We cache the last
+    // refresh time and skip the update when it ran <500ms ago for the SAME pid.
+    // A pid change forces an immediate fresh read (new fg process never stale).
+    // GUI-thread-only: all callers reach here via KSession Q_PROPERTY accessors
+    // or shouldDeferResizeCommit() (resize commit), so no locking is needed.
+    QElapsedTimer _foregroundInfoTimer;
     static int lastSessionId;
     int ptySlaveFd;
 
@@ -619,6 +876,12 @@ private:
     QList<QByteArray> _promptTokens; // Tokens to match at start/end of prompt line
     bool _waitingForPrompt;      // True while watching for a shell prompt
     int _scrollPendingCount;     // Remaining onReceiveBlock calls to scroll on
+    QSize _deferredShellResize;  // Full terminal resize held while idle at a shell prompt
+    bool _hasEstablishedTerminalSize;
+    bool _shouldSnapViewsOnInitialSizeEstablish;  // Only true for attach/replay paths
+    bool _remoteInflatedEmulationActive;  // True when emulation rows exceed local view due to remote PTY rows
+    QString _lastKnownForegroundProcessName;
+    bool _lastKnownForegroundWasInteractiveShell;
 };
 
 /**

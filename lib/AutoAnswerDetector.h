@@ -1,0 +1,229 @@
+/*
+    Copyright (c) 2026 Alex Fabri
+    https://crtplus.fromhelloworld.com
+    https://github.com/hotbit9
+
+    This file is part of CRT Plus.
+
+    CRT Plus is free software: you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+    the Free Software Foundation, either version 3 of the License, or
+    (at your option) any later version.
+
+    CRT Plus is distributed in the hope that it will be useful,
+    but WITHOUT ANY WARRANTY; without even the implied warranty of
+    MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+    GNU General Public License for more details.
+
+    You should have received a copy of the GNU General Public License
+    along with CRT Plus.  If not, see <http://www.gnu.org/licenses/>.
+*/
+
+// App-side auto-answer permission-prompt detector.
+//
+// NOT log-only: a match here leads to a real keystroke. KSession::runAutoAnswerScan
+// feeds this detector, and on a match -- past the misfire guard, the per-session
+// phrase gate and the one-shot latch -- sends "1" via sendTextSynthetic(). The
+// DAEMON's separate recognizer (daemon/autoanswer.cpp) is the log-only one; it
+// only reports WOULD_FIRE and never injects. Do not conflate the two.
+//
+// This is the APP-SIDE recognizer: it operates on the terminal EMULATOR's
+// already-rendered visible grid (one clean text row per line, wrapping and
+// absolute-column cursor moves already resolved) rather than the raw PTY byte
+// stream. It is a faithful port of the VALIDATED structural rules from the
+// daemon recognizer (daemon/autoanswer.cpp match_variant / structural_match) —
+// minus the byte-level ANSI parser and its fail-closed states, which the
+// emulator has already done for us.
+//
+// A match requires: one of the known question prefixes, the complete ordered
+// option set with the U+276F pointer resting on option 1, option 1's label being
+// the bare once-only "Yes" (never a "don't ask again"/"allow all"/"always"
+// grant), and (for every family except WebFetch, which renders none) a footer
+// row. A full-width U+2500 horizontal rule above the question is the usual box
+// top but is OPTIONAL — the genuine two-option "malformed command" box renders
+// none, so its absence must not reject the match. Wrapped option labels are
+// absorbed as continuation rows exactly as in the daemon.
+//
+// The detector is PURE (no view dependency): it takes a visible-screen snapshot
+// and returns a match. The debounce/latch/enabled-gate and the log-only output
+// live in the driver (KSession).
+//
+// That structural match is Claude Code's alone. The other AI command-line
+// programs (Codex, Gemini CLI, Copilot CLI, Antigravity CLI) are answered by the
+// second path below, matchAutoAnswerPrompt: the question is found with
+// find_prompt and question_contains from daemon/prompt_block.cpp, the same code
+// the daemon answers listed questions with, and the answer is Enter on the
+// option the pointer already rests on, which has to be option 1.
+
+#ifndef CRT_AUTOANSWER_DETECTOR_H
+#define CRT_AUTOANSWER_DETECTOR_H
+
+#include <QSet>
+#include <QString>
+#include <QVector>
+
+namespace Konsole
+{
+
+// Result of a structural scan. `matched` false => no live box on the grid.
+// questionRow / lastRow are visible-screen row indices (0 = top visible row);
+// the driver uses them for the bottom-anchor misfire guard. regionHash is a
+// per-box latch key derived from the command-context rows ABOVE the question
+// down through the option/footer rows, so a genuinely different box (a different
+// command — even one that renders Bash's identical generic two-option text) gets
+// a distinct hash and re-fires, while repaints of the SAME box stay identical.
+/// One user-facing trigger PHRASE. Several internal variants can share a phrase:
+/// "Do you want to proceed?" is registered in both a 3-option and a 2-option
+/// shape, but the user sees -- and enables/disables -- one entry. Grouping by
+/// phrase is what makes the settings list match what people actually read on
+/// screen instead of exposing the matcher's internals.
+struct AutoAnswerPhrase {
+    QString id;              // stable key; survives editing `text`. Its prefix names the AI: see AutoAnswerAi.
+    QString text;            // the question prefix shown in settings
+    bool    defaultEnabled = true;
+    /// Whether the question may sit one paragraph above the options, with a
+    /// paragraph of the program's own between (Codex sets a tool's arguments
+    /// there, Gemini CLI and Antigravity CLI an explanation). Read by the
+    /// prompt path only; Claude Code's boxes are matched row by row.
+    bool    setApart = false;
+};
+
+/// The AI command-line programs CRT Plus answers for, in the order Settings
+/// lists them. The same table as app/qml/AiCatalog.js: a phrase's or a rule's
+/// id starts with the AI's prefix ("codex.tool", "claude.user.1700000000"),
+/// the tab's foreground process names the AI, and MSG_TAB_RULES carries it in
+/// the flags byte as `wire` (TAB_AI_* in daemon/protocol.h). An id with no known
+/// prefix belongs to no AI in particular.
+struct AutoAnswerAi {
+    const char *prefix;
+    const char *process;     // "agy" is Antigravity CLI
+    quint8      wire;
+    const char *name;        // what people call it, for the audit log
+    bool        claude;      // matched by detectAutoAnswerPrompt, not by matchAutoAnswerPrompt
+};
+
+/// The AI whose prefix starts `id`, or nullptr.
+const AutoAnswerAi *autoAnswerAiOfId(const QString &id);
+
+/// The AI whose foreground program is `program` (as Session::foregroundProgram
+/// names it), or nullptr for any other program.
+const AutoAnswerAi *autoAnswerAiOfProgram(const QString &program);
+
+/// The built-in phrases, in display order: Claude Code's from the variant table,
+/// then the other programs', whose wording was read off their screens. Seeds the
+/// Mac settings list and, via it, each new session's enabled set. Only Claude
+/// Code's are enabled as shipped.
+QVector<AutoAnswerPhrase> autoAnswerDefaultPhrases();
+
+/// Replace the live phrase list with the user's edited one. Claude Code's
+/// phrases -- and those with no known prefix -- become the structural
+/// detector's variants: built-in ones keep their tuned option-count/label/footer
+/// flags; unknown ones are registered in both option-count shapes with a bare
+/// "Yes" and a required footer. Every phrase is kept for autoAnswerPhrasesOf.
+/// Ignores blank prefixes. It refuses to leave Claude Code's detector empty;
+/// the other programs' phrases are taken as given, an empty list included.
+void setAutoAnswerPhrases(const QVector<AutoAnswerPhrase> &phrases);
+
+/// The live phrases the prompt path matches in a tab running `ai`: those whose
+/// id carries its prefix, and those with no known prefix, in list order.
+QVector<AutoAnswerPhrase> autoAnswerPhrasesOf(const AutoAnswerAi &ai);
+
+/// Whether `program` (as Session::foregroundProgram names it) is a remote login
+/// -- ssh and the others TAB_REMOTE_LOGIN_PROGRAMS in daemon/ai_names.h lists --
+/// whose far end may run any of the AI programs.
+bool autoAnswerRemoteLogin(const QString &program);
+
+/// The phrases the prompt path matches in a remote-login tab, where the AI on
+/// the far end is not known: autoAnswerPhrasesOf every AI but Claude Code (whose
+/// boxes detectAutoAnswerPrompt matches), each phrase once: the AIs in table
+/// order, each one's phrases in list order.
+QVector<AutoAnswerPhrase> autoAnswerRemotePhrases();
+
+/// What the prompt path found on a screen. `screen` is the tab's text as a tool
+/// reading it gets it (Emulation::readableText, rows joined by '\n'), which is
+/// what the daemon matches too.
+struct AutoAnswerPromptMatch {
+    bool    prompt   = false;    // a question with options is on screen
+    bool    matched  = false;    // an armed phrase is in its question and the pointer rests on option 1
+    QString phraseId;            // the phrase that matched, first in list order
+    QString unarmedPhraseId;     // when nothing matched: the first phrase in the question that this session has off
+    bool    pointerOnFirst = false;
+    QString option;              // option 1's label as read, for the audit line
+    QString signature;           // the question and the option lines as read: the one-shot latch key
+    int     firstRow = -1;       // the screen rows of the prompt: its first option, and its last
+    int     lastRow  = -1;       // option or wrapped label row, or the key hints under it
+};
+
+/// Match `phrases` against the question on `screen`. A phrase counts when it is
+/// in `armed` and question_contains finds its text (with its own setApart);
+/// the answer is then Enter, which takes the pointed option, so a match is
+/// reported only with the pointer on option 1 -- every program opens its
+/// prompts there, and option 1 is the plain yes in every captured one. The
+/// pointer is never moved and no digit is typed: the pointer's place is the
+/// whole of the safety here.
+AutoAnswerPromptMatch matchAutoAnswerPrompt(const QString &screen,
+                                            const QVector<AutoAnswerPhrase> &phrases,
+                                            const QSet<QString> &armed);
+
+/// In a remote-login tab, whether a prompt found on rows firstRow..lastRow of
+/// `rows` is the one waiting for input: the cursor (`cursorRow`, a row of `rows`)
+/// is on those rows, or below them with every row after lastRow down to its own
+/// blank. A prompt printed earlier with the far end's shell line under it is old
+/// output, and an answer would go to the shell. Anywhere above them for a
+/// Claude Code box (`claudeBox`), whose far end may park the cursor there.
+/// An unknown cursor (-1) is not at the prompt.
+bool autoAnswerCursorAtPrompt(const QVector<QString> &rows, int firstRow, int lastRow,
+                              int cursorRow, bool claudeBox);
+
+/// Whether `row` is a row of key hints read as a remote login's prompts are: it
+/// starts, past a box border and indent, with a key ("Esc to cancel", "enter
+/// continue", "↑/↓ to navigate"). Words of a footer further along -- a shell
+/// line `echo 'Esc to cancel'` -- do not make one.
+bool autoAnswerKeyHintRow(const QString &row);
+
+/// Whether a question with options is on `screen` (the same text as above),
+/// for clearing the one-shot latches once an answered prompt has gone.
+bool autoAnswerPromptOnScreen(const QString &screen);
+
+struct AutoAnswerMatch {
+    bool    matched     = false;
+    QString variantId;              // e.g. "claude.edit"
+    QString phraseId;               // grouping key; see AutoAnswerPhrase
+    QString opt1Label;              // the bare approval label (always "Yes")
+    quint32 regionHash  = 0;
+    int     questionRow = -1;
+    int     lastRow     = -1;       // last consumed row (footer, or last option)
+    int     footerRow   = -1;       // the footer's row, -1 when none was drawn (WebFetch)
+};
+
+// Optional diagnostic capture of WHY a scan matched or failed.
+// Populated only when a non-null pointer is passed to detectAutoAnswerPrompt().
+// candidateRow/contextRows describe the box that determined the outcome (the
+// matched box on success, else the bottom-most row bearing a known question
+// prefix); failReason names the first predicate that rejected that candidate.
+// Zero-cost when unused: every write is behind a null check, so passing no
+// pointer (the shipping call path) populates nothing. scripts/test-appaa-detector.sh
+// asserts on failReason, so this is test infrastructure, not debug scaffolding.
+struct AutoAnswerDiag {
+    QString          questionPrefix;       // family prefix found on the grid, or empty
+    int              candidateRow    = -1; // grid row bearing that prefix
+    QString          failReason;           // first failing predicate; empty on a match
+    int              contextStartRow = -1; // absolute grid index of contextRows[0]
+    QVector<QString> contextRows;          // raw grid rows around the candidate (rule..footer)
+    // One entry per variant tried, as "<variantId>:<failReason>".
+    // The single failReason above only ever holds the FIRST failure at the FIRST
+    // prefix-bearing row, which hides the common case of several variants each
+    // failing a different predicate on the same box.
+    QStringList      attempts;
+};
+
+// Scan the emulator's visible-screen rows (each a full-width row, blanks as
+// U+0020, box/pointer glyphs verbatim) for a live Claude permission box. Scans
+// bottom-up so it locks onto the lowest (live) box if a stale one is still
+// visible higher on the screen. Side-effect free.
+AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
+                                       AutoAnswerDiag *diag = nullptr);
+
+} // namespace Konsole
+
+#endif // CRT_AUTOANSWER_DETECTOR_H

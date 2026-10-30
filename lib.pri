@@ -1,4 +1,5 @@
-HEADERS += $$PWD/lib/BlockArray.h \
+HEADERS += $$PWD/lib/AutoAnswerDetector.h \
+    $$PWD/lib/BlockArray.h \
     $$PWD/lib/CharacterColor.h \
     $$PWD/lib/Character.h \
     $$PWD/lib/ColorScheme.h \
@@ -21,6 +22,7 @@ HEADERS += $$PWD/lib/BlockArray.h \
     $$PWD/lib/Pty.h \
     $$PWD/lib/PersistentPty.h \
     $$PWD/lib/DaemonClient.h \
+    $$PWD/../daemon/ring_buffer.h \
     $$PWD/lib/ProcessInfo.h \
     $$PWD/lib/Screen.h \
     $$PWD/lib/ScreenWindow.h \
@@ -35,7 +37,8 @@ HEADERS += $$PWD/lib/BlockArray.h \
     $$PWD/lib/ksession.h \
     #$$PWD/lib/qtermwidget.h
 
-SOURCES += $$PWD/lib/BlockArray.cpp \
+SOURCES += $$PWD/lib/AutoAnswerDetector.cpp \
+    $$PWD/lib/BlockArray.cpp \
     $$PWD/lib/ColorScheme.cpp \
     $$PWD/lib/Emulation.cpp \
     $$PWD/lib/Filter.cpp \
@@ -51,6 +54,7 @@ SOURCES += $$PWD/lib/BlockArray.cpp \
     $$PWD/lib/Pty.cpp \
     $$PWD/lib/PersistentPty.cpp \
     $$PWD/lib/DaemonClient.cpp \
+    $$PWD/../daemon/ring_buffer.cpp \
     #$$PWD/lib/qtermwidget.cpp \
     $$PWD/lib/Screen.cpp \
     $$PWD/lib/ScreenWindow.cpp \

@@ -401,6 +401,48 @@ void HistoryScrollBuffer::setMaxNbLines(unsigned int lineCount)
     dynamic_cast<HistoryTypeBuffer*>(m_histType)->m_nbLines = lineCount;
 }
 
+int HistoryScrollBuffer::replaceAllLines(
+    const QVector<QVector<Character>>& newLines,
+    const QVector<bool>& wrappedFlags)
+{
+    Q_ASSERT(newLines.size() == wrappedFlags.size());
+
+    int count = qMin(static_cast<int>(newLines.size()),
+                     static_cast<int>(_maxLineCount));
+    int skip = qMax(0, static_cast<int>(newLines.size()) - count);
+
+    _usedLines = count;
+
+    // Set _head so that bufferIndex(i) == i for all i in [0, count).
+    //
+    // When full (_usedLines == _maxLineCount):
+    //   bufferIndex(i) = (_head + i + 1) % _maxLineCount
+    //   For bufferIndex(0) == 0: _head = _maxLineCount - 1
+    //
+    // When not full (_usedLines < _maxLineCount):
+    //   bufferIndex(i) = i
+    //   _head = _usedLines - 1
+    if (_usedLines == static_cast<int>(_maxLineCount)) {
+        _head = _maxLineCount - 1;
+    } else {
+        _head = (_usedLines > 0) ? (_usedLines - 1) : 0;
+    }
+
+    // Fill sequentially at raw indices 0..count-1
+    for (int i = 0; i < count; i++) {
+        _historyBuffer[i] = newLines[skip + i];
+        _wrappedLine.setBit(i, wrappedFlags[skip + i]);
+    }
+
+    // Clear remaining slots
+    for (int i = count; i < static_cast<int>(_maxLineCount); i++) {
+        _historyBuffer[i].clear();
+        _wrappedLine.clearBit(i);
+    }
+
+    return skip;  // number of lines dropped due to capacity overflow
+}
+
 int HistoryScrollBuffer::bufferIndex(int lineNumber) const
 {
     Q_ASSERT( lineNumber >= 0 );

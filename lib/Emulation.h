@@ -29,9 +29,12 @@
 // Qt
 #include <QKeyEvent>
 //#include <QPointer>
+#include <QString>
 #include <QTextStream>
+#include <QStringList>
 #include <QTimer>
 #include <QStringDecoder>
+#include <QVector>
 
 #include "KeyboardTranslator.h"
 
@@ -158,6 +161,39 @@ public:
   QSize imageSize() const;
 
   /**
+   * Snapshots the CURRENT visible screen (the active screen — primary or the
+   * alt screen of a fullscreen TUI — NOT the history) as one QString per row,
+   * each exactly getColumns() cells wide with blank / wide-char-continuation
+   * cells rendered as U+0020, so ABSOLUTE column positions are preserved. Box
+   * (U+2500) and pointer (U+276F) glyphs are kept verbatim. Also returns the
+   * cursor's position within the visible screen (@p cursorRow / @p cursorCol,
+   * or -1 if unavailable). Side-effect free.
+   *
+   * Used by the app-side auto-answer permission-prompt detector, which needs
+   * the emulator's already-resolved grid (wrapping and absolute-column cursor
+   * moves already applied) rather than the raw PTY byte stream.
+   */
+  void currentScreenSnapshot(QVector<QString> &rows, int &cursorRow, int &cursorCol) const;
+
+  /**
+   * The screen as a person reads it, for an AI tool reading the tab:
+   * @p historyLines lines of scrollback above the visible screen, then the
+   * screen, one row per line with trailing blanks removed. @p screenStart is how
+   * many of @p lines come before the screen; the cursor is relative to the screen.
+   *
+   * Not currentScreenSnapshot(), which keeps exactly one QChar per cell because
+   * the prompt detector counts columns. Here a double-width glyph's trailing
+   * cell is dropped instead of becoming a space, characters outside the BMP are
+   * kept instead of becoming U+FFFD, and combined characters (an emoji with its
+   * variation selector) come back whole. The prompt Claude Code suggests in its
+   * input box -- faint text starting at the cursor, in the one shape measured
+   * from it -- is left out; all other faint text stays, even under the cursor.
+   * The exact shape is spelled out in the function.
+   */
+  void readableText(int historyLines, QStringList &lines, int &screenStart,
+                    int &cursorRow, int &cursorCol) const;
+
+  /**
    * Returns the total number of lines, including those stored in the history.
    */
   int lineCount() const;
@@ -235,6 +271,57 @@ public:
 
   bool programAlternateScreen() const;
 
+  /**
+   * Toggle Screen::setSuppressHistoryGrowth() on the **primary** screen
+   * (_screen[0]). Used by Session during MSG_REPLAY_DATA replay on daemon
+   * reconnect: the daemon's byte ring contains interleaved
+   * \\e[?1049h/\\e[?1049l from TUI cycles (e.g. Claude CLI), and feeding it
+   * through the emulator would scatter the alt-screen content into the
+   * primary screen's HistoryScroll, accumulating duplicate copies after
+   * each reconnect. While the flag is set, scrollUp() on the primary
+   * screen skips addHistLine(), so replay bytes don't grow primary
+   * history. Live MSG_OUTPUT bytes after replay flow normally.
+   */
+  void setSuppressPrimaryHistoryGrowth(bool suppress);
+
+  /**
+   * Returns the number of HistoryScroll lines currently held by the
+   * **primary** screen (_screen[0]). Cheap, side-effect-free read used
+   * by Session::initSession's replayBegan handler to decide whether
+   * MSG_REPLAY_DATA bytes should grow primary HistoryScroll.
+   *
+   * - 0  => no .enc cells were restored; replay must populate
+   *         HistoryScroll normally (do NOT suppress).
+   * - >0 => HistoryScroll already carries content (restored from .enc
+   *         via Session::feedRenderedScrollback, or live use), so
+   *         replay bytes are gap content — suppress to avoid double-
+   *         depositing on top of clean cells.
+   */
+  int primaryHistoryLineCount() const;
+
+  /**
+   * The **primary** screen (_screen[0]) -- the one that owns the session's
+   * HistoryScroll. Stays valid and keeps its full history while a fullscreen
+   * TUI is on the alternate screen, which has no scrollback of its own.
+   * Read-only use; the caller must not take ownership.
+   */
+  Screen* primaryScreen() const;
+
+  /**
+   * Reads the primary screen's history mutation counters atomically and
+   * emits historyAppended() / historyRebuilt() if either advanced since
+   * the last snapshot of the counters. Used by receiveData(), clearHistory(),
+   * setImageSize() and other paths that touch history. The internal "last
+   * seen" counters are updated to the current values before returning, so
+   * back-to-back calls without intervening mutations are no-ops.
+   *
+   * Non-append mutations (resize column reflow, clearHistory) take
+   * precedence over pure appends within the same call: when both rebuilt
+   * and append counters advance, only historyRebuilt() is emitted (the
+   * receiver will SNAPSHOT, which already covers the appended rows).
+   */
+  void notifyHistoryChangesIfAny();
+
 public slots:
 
   /** Change the size of the emulation's image */
@@ -245,6 +332,21 @@ public slots:
    * This is equivalent to calling sendKeyEvent() for each character in @p text in succession.
    */
   virtual void sendText(const QString& text) = 0;
+
+  /**
+   * Same as sendText(), but NOT attributed to a user keypress.
+   *
+   * A real keypress emits outputFromKeypressEvent(), which is wired to
+   * ScreenWindow::scrollToEnd() so that typing returns the viewport to the
+   * bottom. Input the app generates on the user's behalf -- auto-answer
+   * replying "1" to a Claude permission box -- must NOT do that: it would
+   * yank a deliberately scrolled-back viewport to the bottom every time it
+   * fired. The bytes are still delivered identically; only the scroll
+   * side effect is suppressed.
+   *
+   * Defaults to sendText() for emulations that draw no distinction.
+   */
+  virtual void sendTextSynthetic(const QString& text) { sendText(text); }
 
   /**
    * Interprets a key press event and emits the sendData() signal with
@@ -441,8 +543,37 @@ signals:
    */
   void cursorChanged(KeyboardCursorShape cursorShape, bool blinkingCursorEnabled);
 
+  /**
+   * Emitted when cursor visibility changes via DECTCEM (CSI ?25h / ?25l).
+   *
+   * @param visible True if cursor should be shown, false if hidden.
+   */
+  void cursorVisibilityChanged(bool visible);
+
   void handleCommandFromKeyboard(KeyboardTranslator::Command command);
   void outputFromKeypressEvent(void);
+
+  /**
+   * Mac-authoritative scrollback: emitted after a PTY-read flush (or any
+   * other batch of receiveChar() calls) when the primary screen's
+   * HistoryScroll has grown by @p rowsAdded rows. The receiver should
+   * serialize the most recent @p rowsAdded rows of the primary
+   * HistoryScroll and forward them to remote clients as a DELTA_APPEND
+   * push. @p totalLines is the post-mutation HistoryScroll line count
+   * so the receiver can sanity-check against its own "last sent" mark
+   * if needed. Naturally coalesces multi-row bursts inside one
+   * receiveData() call into a single signal.
+   */
+  void historyAppended(int rowsAdded, int totalLines);
+
+  /**
+   * Mac-authoritative scrollback: emitted after the primary screen's
+   * HistoryScroll has been rewritten non-append (resize column reflow,
+   * clearHistory / \\e[3J, scroll-type swap, etc.). The receiver should
+   * bump its push epoch and emit a fresh SNAPSHOT to remote clients;
+   * delta-appends accumulated under the old epoch are no longer valid.
+   */
+  void historyRebuilt();
 
 protected:
   virtual void setMode(int mode) = 0;
@@ -511,6 +642,12 @@ private:
   QTimer _bulkTimer1{this};
   QTimer _bulkTimer2{this};
   QStringDecoder _toUtf16;
+
+  // Last-seen primary screen history counters; see Screen.h for semantics
+  // and notifyHistoryChangesIfAny() for the read/diff protocol.
+  int _lastHistAppendCounter  = 0;
+  int _lastHistRebuiltCounter = 0;
+  int _lastHistDroppedCounter = 0;
 };
 
 }

@@ -30,16 +30,25 @@ key Backtab     -Ansi  : "\t"
 key Return-Shift-NewLine : "\r"
 key Return-Shift+NewLine : "\r\n"
 
-key Return+Shift         : "\EOM"
+# Shift+Return emits LF (0x0A) for multi-line input in TUIs like Claude Code -
+# plain Return still emits CR/CRLF (see entries above for "submit" semantics).
+# This matches what Apple Terminal's /terminal-setup keymap and VSCode's
+# `terminal.sendSequence "\n"` binding write, and what iTerm2/WezTerm emit
+# natively for Shift+Enter. Consumers distinguish "insert newline in prompt"
+# (LF) from "submit" (CR) by the byte value.
+# (Konsole's historical "\EOM" - VT100 PF2 / Application keypad Enter -
+# is replaced; nothing in the supported app set relies on it.)
+key Return+Shift         : "\n"
 
-# Backspace and Delete codes are preserving CTRL-H.
-#
-# Backspace without CTRL sends '^H'; this matches XTerm behaviour
-# BS, hex \x08, \b
-key Backspace -Control : "\b"
+# Backspace: plain sends ^? (DEL, \x7f); Ctrl+Backspace sends ^H (BS, \x08).
+# A Claude CLI running on Windows treats ^H as delete-WORD and ^? as
+# delete-CHAR, so plain Backspace must send ^? to delete a single character
+# (matching the remote client, which sends \x7f). Word-delete is reserved for
+# Ctrl+Backspace. On macOS/Unix sessions both bytes delete a char, so this
+# only changes behaviour for Windows sessions.
+key Backspace -Control : "\x7f"
 
-# Match xterm behaviour: Backspace sends '^?' when Control is pressed
-key Backspace +Control : "\x7f"
+key Backspace +Control : "\b"
 
 # Arrow keys in VT52 mode
 # shift up/down are reserved for scrolling.

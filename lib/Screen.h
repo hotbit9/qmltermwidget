@@ -374,6 +374,13 @@ public:
      */
     void resizeImage(int new_lines, int new_columns);
 
+    /** Legacy resize without reflow (for alternate screen or TUI apps). */
+    void resizeImageLegacy(int new_lines, int new_columns);
+
+    /** Mark this screen as the alternate screen (no reflow on resize). */
+    void setAlternateScreen(bool alt) { _isAlternateScreen = alt; }
+    bool isAlternateScreen() const { return _isAlternateScreen; }
+
     /**
      * Returns the current screen image.
      * The result is an array of Characters of size [getLines()][getColumns()] which
@@ -393,6 +400,69 @@ public:
      * other attributes control the size of characters in the line.
      */
     QVector<LineProperty> getLineProperties( int startLine , int endLine ) const;
+
+    /**
+     * Returns the most recent @p maxRows rows from the history scroll as
+     * (cells, line_wrapped) pairs. If history has fewer than @p maxRows rows,
+     * all available rows are returned. Used for serializing pre-rendered
+     * scrollback to remote clients (cell-based forwarding via
+     * MSG_PUSH_RENDERED_SCROLLBACK).
+     */
+    QVector<QPair<QVector<Character>, bool>> getHistoryRows(int maxRows) const;
+
+    /**
+     * Append a single historical row of pre-rendered cells directly into the
+     * HistoryScroll, bypassing the emulator. Used by Session::feedScrollback
+     * to restore cell-format scrollback (.enc on disk) without re-running the
+     * bytes through the VT parser. Mirrors the history-mutation portion of
+     * addHistLine() (selection-marker shift) without touching the visible
+     * screenLines / cursor / scroll-region state.
+     *
+     * Pre-condition: hasScroll() == true (caller is responsible for
+     * configuring history before invoking).
+     */
+    void appendHistoricalCells(const QVector<Character> &cells, bool wrapped);
+
+    /**
+     * When true, scrollUp() will NOT push the top screen line into the
+     * HistoryScroll via addHistLine(). Used during MSG_REPLAY_DATA replay on
+     * daemon-attach so the daemon's byte-stream replay doesn't duplicate
+     * history rows that were already restored from .enc into HistoryScroll
+     * via appendHistoricalCells().
+     */
+    void setSuppressHistoryGrowth(bool suppress) { _suppressHistoryGrowth = suppress; }
+    bool suppressHistoryGrowth() const { return _suppressHistoryGrowth; }
+
+    // ---- HistoryScroll mutation tracking (Mac-authoritative scrollback) ----
+    //
+    // Plain ints incremented on every meaningful HistoryScroll mutation. The
+    // owning Emulation reads them before/after each PTY-read flush (and after
+    // resize / clearHistory) to decide whether to emit a DELTA_APPEND or a
+    // SNAPSHOT push to remote clients.
+    //
+    //   _histAppendCounter   — bumped once per row appended via addHistLine()
+    //                          OR appendHistoricalCells(). Strictly monotonic.
+    //                          Coalesce-friendly: many appends inside one
+    //                          receiveData() pass collapse into one delta.
+    //
+    //   _histRebuiltCounter  — bumped whenever the HistoryScroll is rewritten
+    //                          non-append (resizeImage column reflow,
+    //                          setScroll which is how Emulation::clearHistory
+    //                          empties it). The Emulation observer treats any
+    //                          delta on this counter as "history is no longer
+    //                          a strict suffix of last snapshot" and emits a
+    //                          fresh SNAPSHOT (epoch++).
+    //
+    //   _histDroppedCounter  — bumped when a finite-history scroll drops the
+    //                          oldest line to make room for a new one. The
+    //                          Emulation observer needs this to detect the
+    //                          "ring filled, oldest line aged out" case
+    //                          which clients treat as a non-pure-append (the
+    //                          previous line indices shifted by 1) and so
+    //                          requires a SNAPSHOT rather than DELTA_APPEND.
+    int historyAppendCounter() const  { return _histAppendCounter; }
+    int historyRebuiltCounter() const { return _histRebuiltCounter; }
+    int historyDroppedCounter() const { return _histDroppedCounter; }
 
 
     /** Return the number of lines. */
@@ -652,6 +722,18 @@ private:
 
     // history buffer ---------------
     HistoryScroll* history;
+    // Gate addHistLine(): when true, scrollUp() will not push the top screen
+    // line into history. See setSuppressHistoryGrowth().
+    bool _suppressHistoryGrowth = false;
+
+    // History mutation counters used by the Mac-authoritative scrollback
+    // delta/snapshot push pipeline. See historyAppendCounter() above for the
+    // semantics. Only incremented when an actual mutation lands in
+    // HistoryScroll (gated on hasScroll()) so the Emulation observer doesn't
+    // wake up for every scrollUp() that's already a no-op.
+    int _histAppendCounter  = 0;
+    int _histRebuiltCounter = 0;
+    int _histDroppedCounter = 0;
 
     // cursor location
     int cuX;
@@ -698,6 +780,9 @@ private:
         CharacterColor background;
     };
     SavedState savedState;
+
+
+    bool _isAlternateScreen = false;
 
     // last position where we added a character
     int lastPos;

@@ -90,7 +90,10 @@ Session *TermWidgetImpl::createSession(QWidget* parent)
     session->setAutoClose(true);
 
     session->setFlowControlEnabled(true);
-    session->setHistoryType(HistoryTypeBuffer(1000));
+    // See ksession.cpp: 1M-line buffer is effectively unlimited and avoids
+    // the file-backed-history reflow gap (HistoryScrollFile lacks
+    // replaceAllLines).
+    session->setHistoryType(HistoryTypeBuffer(1000000));
 
     session->setDarkBackground(true);
 
@@ -604,6 +607,16 @@ void QTermWidget::zoomOut()
     setZoom(-STEP_ZOOM);
 }
 
+void QTermWidget::syncTerminalSize()
+{
+    QMetaObject::invokeMethod(m_impl->m_session, "updateTerminalSize", Qt::DirectConnection);
+}
+
+void QTermWidget::refresh()
+{
+    m_impl->m_session->refresh();
+}
+
 void QTermWidget::setKeyBindings(const QString & kb)
 {
     m_impl->m_session->setKeyBindings(kb);
@@ -723,6 +736,9 @@ Filter::HotSpot* QTermWidget::getHotSpotAt(const QPoint &pos) const
 
 Filter::HotSpot* QTermWidget::getHotSpotAt(int row, int column) const
 {
+    // Consumer of hotspots: force any pending debounced filter pass to run so
+    // the lookup never reads stale hotspots.
+    m_impl->m_terminalDisplay->flushPendingFilters();
     return m_impl->m_terminalDisplay->filterChain()->hotSpotAt(row, column);
 }
 

@@ -3,6 +3,8 @@ TARGET = qmltermwidget
 QT += qml quick widgets network
 CONFIG += qt plugin
 DEFINES += QTERMWIDGET_LIBRARY
+# Xcode 26.4+ SDK: Qt headers call __yield() without including <arm_acle.h>
+QMAKE_CXXFLAGS += -Wno-error=implicit-function-declaration
 
 include(lib.pri)
 
@@ -10,6 +12,14 @@ DESTDIR = $$OUT_PWD/QMLTermWidget
 
 DEFINES += HAVE_POSIX_OPENPT HAVE_SYS_TIME_H
 macx:DEFINES += HAVE_UTMPX _UTMPX_COMPAT HAVE_PTSNAME HAVE_UNLOCKPT HAVE_GRANTPT
+
+# Match app.pro: short git SHA used as the HELLO build_id sent to crt-sessiond.
+# Must match the daemon's DAEMON_BUILD_ID. Falls back to QCoreApplication
+# applicationVersion() when not built from a git checkout.
+APP_BUILD_ID = $$system(git -C \"$$PWD/..\" rev-parse --short=12 HEAD 2>/dev/null)
+!isEmpty(APP_BUILD_ID) {
+    DEFINES += APP_BUILD_ID=\\\"$$APP_BUILD_ID\\\"
+}
 
 INCLUDEPATH += $$PWD/lib
 DEPENDPATH  += $$PWD/lib
@@ -25,6 +35,7 @@ QMAKE_POST_LINK = $(COPY_DIR) \"$$PWD/lib/color-schemes\" \"$$DESTDIR\" && \
     $$QMAKE_COPY \"$$PWD/src/QMLTermScrollbar.qml\" \"$$DESTDIR\"
 
 SOURCES += $$PWD/src/qmltermwidget_plugin.cpp \
+    $$PWD/../daemon/prompt_block.cpp
 
 OTHER_FILES += \
     src/QMLTermScrollbar.qml \

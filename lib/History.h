@@ -117,6 +117,18 @@ public:
 
   virtual void addLine(bool previousWrapped=false) = 0;
 
+  /**
+   * Replace all history content atomically (for reflow).
+   * Returns the number of lines dropped due to capacity overflow.
+   */
+  virtual int replaceAllLines(
+      const QVector<QVector<Character>>& lines,
+      const QVector<bool>& wrappedFlags)
+  {
+      Q_UNUSED(lines); Q_UNUSED(wrappedFlags);
+      return 0;  // Default: no-op (HistoryScrollNone)
+  }
+
   //
   // FIXME:  Passing around constant references to HistoryType instances
   // is very unsafe, because those references will no longer
@@ -178,6 +190,10 @@ public:
   void addCells(const Character a[], int count) override;
   void addCellsVector(const QVector<Character>& cells) override;
   void addLine(bool previousWrapped=false) override;
+
+  int replaceAllLines(
+      const QVector<QVector<Character>>& lines,
+      const QVector<bool>& wrappedFlags) override;
 
   void setMaxNbLines(unsigned int nbLines);
   unsigned int maxNbLines() const { return _maxLineCount; }

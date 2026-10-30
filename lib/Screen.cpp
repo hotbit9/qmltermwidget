@@ -341,14 +341,520 @@ void Screen::restoreCursor()
 
 void Screen::resizeImage(int new_lines, int new_columns)
 {
+    if ((new_lines == lines) && (new_columns == columns))
+        return;
+
+    // Alternate screen or column-unchanged: no reflow, use legacy path
+    if (_isAlternateScreen || new_columns == columns) {
+        resizeImageLegacy(new_lines, new_columns);
+        return;
+    }
+
+    // --- REFLOW PATH ---
+
+    const int oldColumns = columns;
+    const int oldLines = lines;
+    const int histLineCount = history->getLines();
+    const int totalPhysical = histLineCount + oldLines;
+
+    // -------------------------------------------------------
+    // Step 1: Collect all physical lines (history + screen)
+    // -------------------------------------------------------
+    QVector<QVector<Character>> allChars(totalPhysical);
+    QVector<bool> allWrapped(totalPhysical);
+    QVector<LineProperty> allFlags(totalPhysical, LINE_DEFAULT);
+
+    // From history
+    for (int i = 0; i < histLineCount; i++) {
+        int len = history->getLineLen(i);
+        allChars[i].resize(len);
+        if (len > 0)
+            history->getCells(i, 0, len, allChars[i].data());
+        allWrapped[i] = history->isWrappedLine(i);
+        // History doesn't store LINE_DOUBLEWIDTH/HEIGHT, so leave as DEFAULT
+    }
+
+    // From screen
+    for (int i = 0; i < oldLines; i++) {
+        allChars[histLineCount + i] = screenLines[i];
+        allWrapped[histLineCount + i] = (lineProperties[i] & LINE_WRAPPED);
+        allFlags[histLineCount + i] = lineProperties[i];
+    }
+
+    // -------------------------------------------------------
+    // Step 2: Cursor position in physical line coordinates
+    // -------------------------------------------------------
+    int cursorPhysLine = histLineCount + cuY;
+    int cursorPhysCol = cuX;
+
+    // -------------------------------------------------------
+    // Step 3: Build logical lines
+    // -------------------------------------------------------
+    struct PhysicalLine {
+        QVector<Character> chars;
+        bool wrapped;
+        LineProperty extraFlags;
+    };
+
+    struct LogicalLine {
+        QVector<Character> chars;
+        bool hasDoubleWidthHeight;
+        QVector<PhysicalLine> originalPhysicals;
+    };
+
+    QVector<LogicalLine> logicals;
+    logicals.reserve(totalPhysical / 2 + 1);
+
+    int cursorLogical = -1;
+    int cursorLogicalCharOffset = -1;
+
+    for (int i = 0; i < totalPhysical; i++) {
+        // Determine if the PREVIOUS line was truly wrapped (not just
+        // shell padding like zsh's PROMPT_SP which fills a line with
+        // spaces causing LINE_WRAPPED to be set).
+        //
+        // Beyond the explicit LINE_WRAPPED flag set by the emulator, we also
+        // apply a heuristic for TUI applications (Claude CLI, vim, htop, etc.)
+        // that draw their UI via absolute cursor positioning. Such apps emit
+        // \e[Y;1H to position the cursor, then write a row of content. The
+        // emulator never marks these rows LINE_WRAPPED because the wrap
+        // detection only fires when a glyph would be written PAST `columns`,
+        // and TUI rows are sized to fit exactly. Without this heuristic,
+        // TUI history is preserved verbatim at the old column width when the
+        // user resizes the window — a wider window leaves dead space, a
+        // narrower window clips. Two consecutive column-filling rows are
+        // overwhelmingly TUI content rather than coincidental shell output,
+        // so we treat them as a single logical line that the re-wrap loop
+        // can flow into the new geometry.
+        bool prevWrapped = false;
+        if (i > 0 && allWrapped[i - 1]) {
+            // Check if previous line was all default-char spaces
+            const QVector<Character>& prevPhys = allChars[i - 1];
+            bool allDefault = true;
+            for (int c = 0; c < prevPhys.size(); c++) {
+                if (!(prevPhys[c] == defaultChar)) {
+                    allDefault = false;
+                    break;
+                }
+            }
+            prevWrapped = !allDefault;  // Only truly wrapped if it had real content
+        } else if (i > 0 && !allWrapped[i - 1]) {
+            // Heuristic: TUI content lacks LINE_WRAPPED markers because it
+            // uses absolute cursor positioning. Detect by looking at both
+            // sides of the boundary — both must fill (or nearly fill) the
+            // old column width and end on a non-default cell. Requiring
+            // BOTH sides be column-filling avoids merging a one-off
+            // 80-char shell line ("$ printf '%80s' '' | tr ' ' x") into
+            // the prompt that follows it.
+            //
+            // Reject the merge when either side touches a Unicode
+            // box-drawing character (U+2500..U+257F) at the boundary —
+            // those are unambiguous grid markers, not prose, and merging
+            // them would coalesce TUI table rows (border + content) since
+            // every box-drawing glyph counts as a "non-default cell".
+            // We probe a few cells on each side (last K of prev / first
+            // K of cur) so a content row that happens to start or end
+            // mid-table column still gets recognised as a grid.
+            const QVector<Character>& prevPhys = allChars[i - 1];
+            const QVector<Character>& curPhys  = allChars[i];
+
+            // Treat a row as "column-filling" if its visible width is at
+            // least oldColumns - kFillSlack. Strict equality misses TUI
+            // output that strips trailing whitespace before emitting the
+            // row terminator.
+            const int kFillSlack = 2;
+            auto visibleLen = [&](const QVector<Character>& row) {
+                int n = row.size();
+                while (n > 0 && row[n - 1] == defaultChar) n--;
+                return n;
+            };
+            const int prevLen = visibleLen(prevPhys);
+            const int curLen  = visibleLen(curPhys);
+
+            if (oldColumns > 0
+                && prevLen >= oldColumns - kFillSlack
+                && curLen  >= oldColumns - kFillSlack
+                && prevLen > 0 && curLen > 0)
+            {
+                // Probe the boundary for box-drawing characters. K=4
+                // cells on each side is enough to catch the typical
+                // └─┴─┘ / ├─┤ run at a table seam without giving false
+                // negatives on real prose that ends in punctuation.
+                const int kProbe = 4;
+                bool sawBoxDrawing = false;
+                int probeFrom = qMax(0, prevLen - kProbe);
+                for (int k = probeFrom; k < prevLen && !sawBoxDrawing; k++) {
+                    if (prevPhys[k].isLineChar()) sawBoxDrawing = true;
+                }
+                int probeTo = qMin(curLen, kProbe);
+                for (int k = 0; k < probeTo && !sawBoxDrawing; k++) {
+                    if (curPhys[k].isLineChar()) sawBoxDrawing = true;
+                }
+
+                if (!sawBoxDrawing) {
+                    const Character& prevLast = prevPhys[prevLen - 1];
+                    const Character& curLast  = curPhys[curLen - 1];
+                    if (!(prevLast == defaultChar) && !(curLast == defaultChar))
+                        prevWrapped = true;
+                }
+            }
+        }
+
+        if (i == 0 || !prevWrapped) {
+            // Start of a new logical line
+            LogicalLine newLogical;
+            newLogical.hasDoubleWidthHeight = false;
+            logicals.append(newLogical);
+        }
+
+        LogicalLine& current = logicals.last();
+        QVector<Character>& phys = allChars[i];
+        LineProperty flags = allFlags[i];
+
+        // Detect DOUBLEWIDTH/DOUBLEHEIGHT
+        if (flags & (LINE_DOUBLEWIDTH | LINE_DOUBLEHEIGHT)) {
+            current.hasDoubleWidthHeight = true;
+        }
+
+        // Determine effective length for this physical line
+        int effectiveLen;
+        if (allWrapped[i]) {
+            // Check if this line is all default-char spaces (shell padding)
+            bool allDefault = true;
+            for (int c = 0; c < phys.size(); c++) {
+                if (!(phys[c] == defaultChar)) {
+                    allDefault = false;
+                    break;
+                }
+            }
+            if (allDefault) {
+                // Shell padding line: treat as empty (strip all spaces)
+                effectiveLen = 0;
+            } else {
+                // Real wrapped line: pad to full oldColumns width
+                effectiveLen = oldColumns;
+            }
+        } else {
+            // Final line of logical group: strip trailing defaultChar
+            effectiveLen = phys.size();
+            while (effectiveLen > 0 && phys[effectiveLen - 1] == defaultChar)
+                effectiveLen--;
+        }
+
+        // Track cursor BEFORE appending (need current chars.size())
+        if (i == cursorPhysLine) {
+            cursorLogical = logicals.size() - 1;
+            cursorLogicalCharOffset = current.chars.size() + cursorPhysCol;
+        }
+
+        // If this logical line has double-width/height, save original
+        // physical lines for passthrough
+        if (current.hasDoubleWidthHeight) {
+            PhysicalLine orig;
+            orig.chars = phys;
+            orig.wrapped = allWrapped[i];
+            orig.extraFlags = flags;
+            current.originalPhysicals.append(orig);
+        }
+
+        // Append characters to logical line
+        current.chars.reserve(current.chars.size() + effectiveLen);
+        for (int c = 0; c < effectiveLen; c++) {
+            current.chars.append(c < phys.size() ? phys[c] : defaultChar);
+        }
+    }
+
+    // -------------------------------------------------------
+    // Step 4: Re-wrap each logical line at new_columns
+    // -------------------------------------------------------
+    QVector<QVector<Character>> newPhysChars;
+    QVector<bool> newPhysWrapped;
+    QVector<LineProperty> newPhysFlags;
+    int estimatedLines = totalPhysical + totalPhysical / 4;
+    newPhysChars.reserve(estimatedLines);
+    newPhysWrapped.reserve(estimatedLines);
+    newPhysFlags.reserve(estimatedLines);
+
+    int newCuY = 0, newCuX = 0;
+    bool cursorFound = false;
+
+    for (int li = 0; li < logicals.size(); li++) {
+        const LogicalLine& logical = logicals[li];
+
+        // --- DOUBLEWIDTH/DOUBLEHEIGHT: pass through without reflow ---
+        if (logical.hasDoubleWidthHeight) {
+            for (int p = 0; p < logical.originalPhysicals.size(); p++) {
+                const PhysicalLine& orig = logical.originalPhysicals[p];
+                newPhysChars.append(orig.chars);
+                newPhysWrapped.append(orig.wrapped);
+                newPhysFlags.append(orig.extraFlags);
+            }
+            // Cursor in a double-width line: preserve relative position
+            if (li == cursorLogical && !cursorFound) {
+                newCuY = newPhysChars.size() - 1;
+                newCuX = qMin(cursorLogicalCharOffset, new_columns - 1);
+                cursorFound = true;
+            }
+            continue;
+        }
+
+        const QVector<Character>& src = logical.chars;
+
+        // Handle empty logical line (blank line from hard newline)
+        if (src.isEmpty()) {
+            if (li == cursorLogical && !cursorFound) {
+                newCuY = newPhysChars.size();
+                newCuX = 0;
+                cursorFound = true;
+            }
+            newPhysChars.append(QVector<Character>());
+            newPhysWrapped.append(false);
+            newPhysFlags.append(LINE_DEFAULT);
+            continue;
+        }
+
+        int logicalCharIdx = 0;
+
+        while (logicalCharIdx < src.size()) {
+            int physLineStartIdx = logicalCharIdx;
+            QVector<Character> physLine;
+            physLine.reserve(new_columns);
+            int colsUsed = 0;
+
+            while (logicalCharIdx < src.size()) {
+                wchar_t ch = src[logicalCharIdx].character;
+
+                // Padding character after double-width (character == 0)
+                if (ch == 0) {
+                    // Second cell of a double-width char -- already
+                    // appended with the primary char below.
+                    logicalCharIdx++;
+                    continue;
+                }
+
+                int w = konsole_wcwidth(ch);
+                if (w <= 0) w = 1;
+
+                if (colsUsed + w > new_columns)
+                    break;
+
+                physLine.append(src[logicalCharIdx]);
+                colsUsed += 1;
+
+                // Double-width: also grab the padding cell
+                if (w == 2) {
+                    if (logicalCharIdx + 1 < src.size()
+                        && src[logicalCharIdx + 1].character == 0) {
+                        physLine.append(src[logicalCharIdx + 1]);
+                        colsUsed += 1;
+                        logicalCharIdx++;
+                    } else {
+                        // Synthesize padding cell
+                        Character pad;
+                        pad.character = 0;
+                        pad.foregroundColor = src[logicalCharIdx].foregroundColor;
+                        pad.backgroundColor = src[logicalCharIdx].backgroundColor;
+                        pad.rendition = src[logicalCharIdx].rendition;
+                        physLine.append(pad);
+                        colsUsed += 1;
+                    }
+                }
+
+                logicalCharIdx++;
+            }
+
+            bool isWrapped = (logicalCharIdx < src.size());
+
+            // --- Cursor tracking ---
+            if (li == cursorLogical && !cursorFound
+                && cursorLogicalCharOffset >= physLineStartIdx
+                && cursorLogicalCharOffset < logicalCharIdx)
+            {
+                newCuY = newPhysChars.size();
+                // Compute column by walking from physLineStartIdx to offset
+                newCuX = 0;
+                for (int k = physLineStartIdx; k < cursorLogicalCharOffset; k++) {
+                    if (k < src.size() && src[k].character == 0) continue;  // skip padding
+                    if (k < src.size()) {
+                        int kw = konsole_wcwidth(src[k].character);
+                        if (kw <= 0) kw = 1;
+                        newCuX += kw;
+                    }
+                }
+                cursorFound = true;
+            }
+
+            newPhysChars.append(physLine);
+            newPhysWrapped.append(isWrapped);
+            newPhysFlags.append(LINE_DEFAULT);
+        }
+
+        // Cursor at end of logical line (past all chars)
+        if (li == cursorLogical && !cursorFound) {
+            newCuY = newPhysChars.size() - 1;
+            // Column = width of the last physical line
+            newCuX = 0;
+            const QVector<Character>& lastPhys = newPhysChars.last();
+            for (int k = 0; k < lastPhys.size(); k++) {
+                if (lastPhys[k].character == 0) continue;
+                int kw = konsole_wcwidth(lastPhys[k].character);
+                if (kw <= 0) kw = 1;
+                newCuX += kw;
+            }
+            cursorFound = true;
+        }
+    }
+
+    // -------------------------------------------------------
+    // Step 5: Split into history and screen
+    // -------------------------------------------------------
+    int totalNewPhys = newPhysChars.size();
+    int newHistCount = qMax(0, totalNewPhys - new_lines);
+    int newScrCount = qMin(totalNewPhys, new_lines);
+    int scrStart = totalNewPhys - newScrCount;
+
+    // Rebuild history
+    QVector<QVector<Character>> histLines(newHistCount);
+    QVector<bool> histWrapped(newHistCount);
+    for (int i = 0; i < newHistCount; i++) {
+        histLines[i] = newPhysChars[i];
+        histWrapped[i] = newPhysWrapped[i];
+    }
+
+    int droppedByReflow = 0;
+    if (newHistCount > 0 || history->getLines() > 0) {
+        droppedByReflow = history->replaceAllLines(histLines, histWrapped);
+        // Column reflow rewrote HistoryScroll non-append. Tell the
+        // Mac-authoritative push pipeline (via Emulation observer) that
+        // the next push must be a SNAPSHOT — every client-mirrored row index
+        // is now invalidated.
+        ++_histRebuiltCounter;
+    }
+    _droppedLines += droppedByReflow;
+
+    // Rebuild screen
+    delete[] screenLines;
+    screenLines = new ImageLine[new_lines + 1];
+    lineProperties.resize(new_lines + 1);
+
+    for (int i = 0; i < newScrCount; i++) {
+        screenLines[i] = newPhysChars[scrStart + i];
+        lineProperties[i] = newPhysWrapped[scrStart + i]
+                           ? (LINE_WRAPPED | newPhysFlags[scrStart + i])
+                           : newPhysFlags[scrStart + i];
+    }
+    for (int i = newScrCount; i < new_lines + 1; i++) {
+        screenLines[i] = ImageLine();
+        lineProperties[i] = LINE_DEFAULT;
+    }
+
+    // -------------------------------------------------------
+    // Step 6: Update dimensions, cursor, and bookkeeping
+    // -------------------------------------------------------
+    lines = new_lines;
+    columns = new_columns;
+
+    // Remap cursor from absolute physical line index to screen-relative
+    cuX = qMin(newCuX, new_columns - 1);
+    cuY = qMin(qMax(0, newCuY - newHistCount), new_lines - 1);
+
+    // Preserve DECSTBM scroll-region margins across reflow when possible.
+    //
+    // Why this matters: TUI apps that pin a sticky UI to the bottom of the
+    // terminal (Claude Code's prompt panel, less' status line, etc.) call
+    // CSI N;Mr to carve out a scroll region with `bot < lines - 1`. If we
+    // blindly reset margins to full-screen on resize, the pinned UI rows
+    // end up INSIDE the new scroll region. The very next LF/wrap at the
+    // last row routes through Screen::index() → scrollUp(1) → addHistLine(),
+    // and the bottom-pinned UI row gets pushed into HistoryScroll.
+    // Each subsequent redraw appends another phantom row — Mac's own view
+    // still looks right because the TUI keeps overpainting the bottom, but
+    // the Mac-authoritative DELTA_APPEND pushes ship duplicates to remote
+    // clients that render HistoryScroll as a distinct scrollback view.
+    //
+    // Rules (in order). Note `lines` was reassigned to new_lines above, so
+    // the "was the old margin full-screen?" check is keyed off `oldLines`
+    // (captured before reflow) rather than `lines`:
+    //   1. If the old margins were full-screen (top == 0 && bot == oldLines-1),
+    //      treat that as "no custom DECSTBM" and grow to the new full-screen.
+    //      Also covers the construction default (0, 0) reached via the
+    //      Screen(l, c) ctor before any reset() runs.
+    //   2. Otherwise, the program set a real DECSTBM region. Try to preserve
+    //      it: clamp bottom to new_lines - 1, and if (0 <= top < clamped_bot)
+    //      still holds, keep the (clamped) region.
+    //   3. If even the clamped region is degenerate (top >= clamped_bot, or
+    //      top out of new range), fall back to full-screen — better to drop
+    //      the region than corrupt scrollback.
+    const bool wasFullScreen = (_topMargin == 0
+                                && _bottomMargin == oldLines - 1)
+                            || (_topMargin == 0
+                                && _bottomMargin == 0);
+    if (wasFullScreen) {
+        _topMargin    = 0;
+        _bottomMargin = new_lines - 1;
+    } else {
+        const int clampedBottom = qMin(_bottomMargin, new_lines - 1);
+        if (_topMargin >= 0
+            && _topMargin < clampedBottom
+            && clampedBottom < new_lines) {
+            // Preserve (top, clampedBottom) — the DECSTBM region remains
+            // expressible in the new geometry.
+            _bottomMargin = clampedBottom;
+        } else {
+            _topMargin    = 0;
+            _bottomMargin = new_lines - 1;
+        }
+    }
+    initTabStops();
+    clearSelection();
+
+    // Reset stale drawing state
+    lastPos = -1;
+    lastDrawnChar = 0;
+
+    // Reset saved cursor state (DECSC/DECRC). Programs that use this
+    // are alternate-screen apps which skip the reflow path anyway.
+    savedState.cursorColumn = 0;
+    savedState.cursorLine = 0;
+
+    // Set _scrolledLines for ScreenWindow viewport adjustment
+    int newTotalLines = history->getLines() + new_lines;
+    int oldTotalLines = histLineCount + oldLines;
+    _scrolledLines = newTotalLines - oldTotalLines;
+}
+
+void Screen::resizeImageLegacy(int new_lines, int new_columns)
+{
     if ((new_lines==lines) && (new_columns==columns)) return;
+
+    // Capture DECSTBM scroll-region BEFORE any margin clobbering happens
+    // inside this function. We restore (or clamp) at the end so TUI apps
+    // that hold a sticky bottom panel via CSI N;Mr don't see their margins
+    // wiped on resize — see the long comment in resizeImage() for the
+    // phantom-scrollback-row failure mode this guards against.
+    const int savedTopMargin    = _topMargin;
+    const int savedBottomMargin = _bottomMargin;
+    const int oldLines          = lines;
+
+    const bool hasCustomScrollRegion = !(savedTopMargin == 0
+                                         && (savedBottomMargin == oldLines - 1
+                                             || savedBottomMargin == 0));
 
     if (cuY > new_lines-1)
     { // attempt to preserve focus and lines
-        _bottomMargin = lines-1; //FIXME: margin lost
+        _bottomMargin = lines-1; // Temporary, scoped to the scrollUp loop.
         for (int i = 0; i < cuY-(new_lines-1); i++)
         {
-            addHistLine(); scrollUp(0,1);
+            // Row-only resizes happen during profile/font changes. For apps
+            // with a DEC scroll region (Claude, vim-style TUIs), the visible
+            // screen is application UI, not shell scrollback. Appending those
+            // rows to HistoryScroll creates remote-only duplicate banners
+            // because a remote client mirrors HistoryScroll separately from
+            // the active screen. Preserve normal shell behavior for full-screen
+            // margins.
+            if (!_isAlternateScreen && !hasCustomScrollRegion)
+                addHistLine();
+            scrollUp(0,1);
         }
     }
 
@@ -374,9 +880,26 @@ void Screen::resizeImage(int new_lines, int new_columns)
     cuX = qMin(cuX,columns-1);
     cuY = qMin(cuY,lines-1);
 
-    // FIXME: try to keep values, evtl.
-    _topMargin=0;
-    _bottomMargin=lines-1;
+    // Restore DECSTBM margins if still expressible under the new geometry.
+    // Rules mirror resizeImage(): full-screen old margins grow to new
+    // full-screen; a real DECSTBM region clamps its bottom and is preserved
+    // when it remains non-degenerate; otherwise fall back to full-screen.
+    const bool wasFullScreen = !hasCustomScrollRegion;
+    if (wasFullScreen) {
+        _topMargin    = 0;
+        _bottomMargin = new_lines - 1;
+    } else {
+        const int clampedBottom = qMin(savedBottomMargin, new_lines - 1);
+        if (savedTopMargin >= 0
+            && savedTopMargin < clampedBottom
+            && clampedBottom < new_lines) {
+            _topMargin    = savedTopMargin;
+            _bottomMargin = clampedBottom;
+        } else {
+            _topMargin    = 0;
+            _bottomMargin = new_lines - 1;
+        }
+    }
     initTabStops();
     clearSelection();
 }
@@ -566,6 +1089,34 @@ QVector<LineProperty> Screen::getLineProperties( int startLine , int endLine ) c
     {
         result[index]=lineProperties[line];
         index++;
+    }
+
+    return result;
+}
+
+QVector<QPair<QVector<Character>, bool>> Screen::getHistoryRows(int maxRows) const
+{
+    QVector<QPair<QVector<Character>, bool>> result;
+    if (!history || maxRows <= 0)
+        return result;
+
+    const int total = history->getLines();
+    if (total <= 0)
+        return result;
+
+    const int start = (total > maxRows) ? (total - maxRows) : 0;
+    const int count = total - start;
+    result.reserve(count);
+
+    for (int i = start; i < total; ++i) {
+        const int len = history->getLineLen(i);
+        QVector<Character> cells;
+        if (len > 0) {
+            cells.resize(len);
+            history->getCells(i, 0, len, cells.data());
+        }
+        const bool wrapped = history->isWrappedLine(i);
+        result.append(qMakePair(cells, wrapped));
     }
 
     return result;
@@ -888,7 +1439,10 @@ void Screen::resetScrolledLines()
 void Screen::scrollUp(int n)
 {
     if (n == 0) n = 1; // Default
-    if (_topMargin == 0) addHistLine(); // history.history
+    // Skip addHistLine() when suppressHistoryGrowth is set. This is used by
+    // Session::feedScrollback() during daemon-replay so the byte-stream replay
+    // doesn't append duplicate rows already injected via appendHistoricalCells.
+    if (_topMargin == 0 && !_suppressHistoryGrowth) addHistLine(); // history.history
     scrollUp(_topMargin, n);
 }
 
@@ -1106,12 +1660,10 @@ void Screen::clearToBeginOfScreen()
 
 void Screen::clearEntireScreen()
 {
-    // Add entire screen to history
-    for (int i = 0; i < (lines-1); i++)
-    {
-        addHistLine(); scrollUp(0,1);
-    }
-
+    // Erase the visible region in place. Scrollback is preserved and only grows
+    // from natural newline-driven scrolling - matching macOS Terminal / iTerm2.
+    // TUIs (Claude CLI, vim, htop) that redraw via CSI 2 J on the main screen
+    // do not pollute scrollback with partial frames.
     clearImage(loc(0,0),loc(columns-1,lines-1),' ');
 }
 
@@ -1456,6 +2008,16 @@ void Screen::addHistLine()
 
         int newHistLines = history->getLines();
 
+        // History was just mutated: bump the append counter unconditionally
+        // (the row landed in HistoryScroll regardless of whether the buffer
+        // was full and rotated). When the buffer was full and the oldest
+        // line aged out, also bump the dropped counter so the Mac-authoritative
+        // push pipeline knows the previous snapshot's indices shifted and a
+        // pure DELTA_APPEND is no longer safe.
+        ++_histAppendCounter;
+        if (newHistLines == oldHistLines)
+            ++_histDroppedCounter;
+
         bool beginIsTL = (selBegin == selTopLeft);
 
         // If the history is full, increment the count
@@ -1506,6 +2068,67 @@ int Screen::getHistLines() const
     return history->getLines();
 }
 
+void Screen::appendHistoricalCells(const QVector<Character> &cells, bool wrapped)
+{
+    if (!hasScroll())
+        return;
+
+    int oldHistLines = history->getLines();
+
+    history->addCellsVector(cells);
+    history->addLine(wrapped);
+
+    int newHistLines = history->getLines();
+
+    // Mirror addHistLine()'s mutation tracking — feedScrollback() seeding
+    // historical rows is functionally identical to live history growth from
+    // the perspective of remote clients mirroring our HistoryScroll. We
+    // intentionally bump even during seed because Session::feedScrollback
+    // runs before any remote is attached; the counter reflects "what's in
+    // HistoryScroll right now" so the first SNAPSHOT push captures the
+    // restored content correctly.
+    ++_histAppendCounter;
+    if (newHistLines == oldHistLines)
+        ++_histDroppedCounter;
+
+    // Mirror addHistLine()'s selection-marker shift: if the caller had an
+    // active selection in history, growing history by one row means the
+    // logical (line, column) location of every existing history cell shifts
+    // by +1 row in the visible scrollback. We don't shift screenLines or
+    // touch the cursor — feedScrollback() restores the visible screen via
+    // emulator replay AFTER all history has been seeded.
+    bool beginIsTL = (selBegin == selTopLeft);
+
+    if (newHistLines == oldHistLines)
+        _droppedLines++;
+
+    if (newHistLines > oldHistLines)
+    {
+        if (selBegin != -1)
+        {
+            selTopLeft += columns;
+            selBottomRight += columns;
+        }
+    }
+
+    if (selBegin != -1)
+    {
+        int top_BR = loc(0, 1 + newHistLines);
+        if (selTopLeft < top_BR)
+            selTopLeft -= columns;
+        if (selBottomRight < top_BR)
+            selBottomRight -= columns;
+        if (selBottomRight < 0)
+            clearSelection();
+        else if (selTopLeft < 0)
+            selTopLeft = 0;
+        if (beginIsTL)
+            selBegin = selTopLeft;
+        else
+            selBegin = selBottomRight;
+    }
+}
+
 void Screen::setScroll(const HistoryType& t , bool copyPreviousScroll)
 {
     clearSelection();
@@ -1518,6 +2141,12 @@ void Screen::setScroll(const HistoryType& t , bool copyPreviousScroll)
         history = t.scroll(nullptr);
         delete oldScroll;
     }
+
+    // Non-append history mutation: HistoryScroll was rebuilt or wiped (e.g.
+    // Emulation::clearHistory triggered by \e[3J). The Mac-authoritative
+    // push pipeline observes this counter and emits a SNAPSHOT (epoch++)
+    // whenever it advances, replacing the client-side scrollback mirror wholesale.
+    ++_histRebuiltCounter;
 }
 
 bool Screen::hasScroll() const

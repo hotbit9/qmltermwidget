@@ -282,6 +282,8 @@ public:
 
     UrlFilter();
 
+    static QString trimUrlBoundary(const QString& url);
+
 protected:
     RegExpFilter::HotSpot* newHotSpot(int,int,int,int) override;
 

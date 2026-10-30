@@ -23,6 +23,7 @@
 // System
 #include <iostream>
 #include <cstdlib>
+#include <utility>
 
 // Qt
 #include <QAction>
@@ -190,6 +191,8 @@ void TerminalImageFilterChain::setImage(const Character* const image , int lines
         _linePositions->append(_buffer->length());
         decoder.decodeLine(image + i*columns,columns,LINE_DEFAULT);
 
+        bool wrapped = lineProperties.value(i,LINE_DEFAULT) & LINE_WRAPPED;
+
         // pretend that each line ends with a newline character.
         // this prevents a link that occurs at the end of one line
         // being treated as part of a link that occurs at the start of the next line
@@ -200,7 +203,7 @@ void TerminalImageFilterChain::setImage(const Character* const image , int lines
         // TODO - Use the "line wrapped" attribute associated with lines in a
         // terminal image to avoid adding this imaginary character for wrapped
         // lines
-        if ( !(lineProperties.value(i,LINE_DEFAULT) & LINE_WRAPPED) )
+        if ( !wrapped )
             lineStream << QLatin1Char('\n');
     }
     decoder.end();
@@ -445,7 +448,7 @@ UrlFilter::HotSpot::HotSpot(int startLine,int startColumn,int endLine,int endCol
 
 UrlFilter::HotSpot::UrlType UrlFilter::HotSpot::urlType() const
 {
-    QString url = capturedTexts().constFirst();
+    QString url = UrlFilter::trimUrlBoundary(capturedTexts().constFirst());
 
     if ( FullUrlRegExp.match(url).hasMatch() )
         return StandardUrl;
@@ -457,7 +460,7 @@ UrlFilter::HotSpot::UrlType UrlFilter::HotSpot::urlType() const
 
 void UrlFilter::HotSpot::activate(const QString& actionName)
 {
-    QString url = capturedTexts().constFirst();
+    QString url = UrlFilter::trimUrlBoundary(capturedTexts().constFirst());
 
     const UrlType kind = urlType();
 
@@ -507,6 +510,67 @@ const QRegularExpression UrlFilter::CompleteUrlRegExp(QLatin1Char('(')+FullUrlRe
 UrlFilter::UrlFilter()
 {
     setRegExp( CompleteUrlRegExp );
+}
+
+QString UrlFilter::trimUrlBoundary(const QString& url)
+{
+    QString result = url;
+
+    auto openingFor = [](QChar close) -> QChar {
+        if (close == QLatin1Char(')')) return QLatin1Char('(');
+        if (close == QLatin1Char(']')) return QLatin1Char('[');
+        if (close == QLatin1Char('}')) return QLatin1Char('{');
+        return QChar();
+    };
+
+    while (!result.isEmpty()) {
+        const QChar last = result.back();
+
+        // Trailing characters that terminate a URL in prose but are almost never
+        // part of the address: sentence punctuation and quotes (straight and
+        // typographic). This is the single boundary point feeding BOTH the
+        // context-menu Copy (hotSpotTextAt -> reconstructMultiLineUrl) and Open
+        // (activateHotSpot -> HotSpot::activate), plus the raw-line reconstruction,
+        // so cleaning here fixes all of them at once. The regex already excludes a
+        // trailing '"'/'\'' from a single-line capture; this also covers the
+        // reconstructed-from-raw-line case where readLineText grabs an adjacent
+        // quote (e.g. echo "https://example.com"). Closing brackets are handled by
+        // the balance check below (dropped only when they have no matching opener).
+        if (last == QLatin1Char('!') ||
+            last == QLatin1Char(',') ||
+            last == QLatin1Char('.') ||
+            last == QLatin1Char(';') ||
+            last == QLatin1Char(':') ||
+            last == QLatin1Char('?') ||
+            last == QLatin1Char('"') ||
+            last == QLatin1Char('\'') ||
+            last == QChar(0x201D) /* right double quotation mark */ ||
+            last == QChar(0x2019) /* right single quotation mark */) {
+            result.chop(1);
+            continue;
+        }
+
+        const QChar open = openingFor(last);
+        if (open.isNull())
+            break;
+
+        int balance = 0;
+        for (QChar c : std::as_const(result)) {
+            if (c == open)
+                ++balance;
+            else if (c == last)
+                --balance;
+        }
+
+        if (balance < 0) {
+            result.chop(1);
+            continue;
+        }
+
+        break;
+    }
+
+    return result;
 }
 
 UrlFilter::HotSpot::~HotSpot()

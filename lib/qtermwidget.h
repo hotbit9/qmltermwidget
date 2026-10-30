@@ -308,6 +308,12 @@ public slots:
     void zoomIn();
     void zoomOut();
 
+    // Recompute the PTY size from the visible terminal view.
+    void syncTerminalSize();
+
+    // Ask the child process to redraw by nudging the terminal size.
+    void refresh();
+
     // Set size
     void setSize(const QSize &);
 

@@ -164,7 +164,10 @@ void ScreenWindow::clearSelection()
 void ScreenWindow::setWindowLines(int lines)
 {
     Q_ASSERT(lines > 0);
+    if (_windowLines == lines)
+        return;
     _windowLines = lines;
+    _bufferNeedsUpdate = true;
 }
 int ScreenWindow::windowLines() const
 {
@@ -198,7 +201,10 @@ QPoint ScreenWindow::cursorPosition() const
 
 int ScreenWindow::currentLine() const
 {
-    return qBound(0,_currentLine,lineCount()-windowLines());
+    // Preserve the current top line when the window grows. This makes
+    // vertical expansion add blank space below the viewport instead of
+    // revealing older history above and pulling the prompt downward.
+    return qBound(0, _currentLine, qMax(0, lineCount() - 1));
 }
 
 void ScreenWindow::scrollBy( RelativeScrollMode mode , int amount )
@@ -215,12 +221,12 @@ void ScreenWindow::scrollBy( RelativeScrollMode mode , int amount )
 
 bool ScreenWindow::atEndOfOutput() const
 {
-    return currentLine() == (lineCount()-windowLines());
+    return currentLine() >= qMax(0, lineCount() - windowLines());
 }
 
 void ScreenWindow::scrollTo( int line )
 {
-    int maxCurrentLineNumber = lineCount() - windowLines();
+    int maxCurrentLineNumber = qMax(0, lineCount() - windowLines());
     line = qBound(0,line,maxCurrentLineNumber);
 
     const int delta = line - _currentLine;
@@ -267,12 +273,25 @@ QRect ScreenWindow::scrollRegion() const
 
 void ScreenWindow::notifyOutputChanged()
 {
+    const int scrolledLines = _screen->scrolledLines();
+    const int droppedLines = _screen->droppedLines();
+    const bool viewportMovedByOutput = scrolledLines != 0 || droppedLines != 0;
+
     // move window to the bottom of the screen and update scroll count
     // if this window is currently tracking the bottom of the screen
     if ( _trackOutput )
     {
-        _scrollCount -= _screen->scrolledLines();
-        _currentLine = qMax(0,_screen->getHistLines() - (windowLines()-_screen->getLines()));
+        const int targetLine = qMax(0,_screen->getHistLines() - (windowLines()-_screen->getLines()));
+        if (viewportMovedByOutput)
+            _scrollCount -= scrolledLines;
+
+        // Re-pin after real scrollback movement, and also after a clear/reset
+        // that leaves the old viewport below the new live screen. Do not move
+        // a fresh, non-scrolled session downward just because its bootstrap
+        // screen is taller than the first visible widget; that hides the first
+        // shell prompt behind blank rows.
+        if (viewportMovedByOutput || _currentLine > targetLine)
+            _currentLine = targetLine;
     }
     else
     {
@@ -282,7 +301,7 @@ void ScreenWindow::notifyOutputChanged()
         // window's current line number will need to
         // be adjusted - otherwise the output will scroll
         _currentLine = qMax(0,_currentLine -
-                              _screen->droppedLines());
+                              droppedLines);
 
         // ensure that the screen window's current position does
         // not go beyond the bottom of the screen

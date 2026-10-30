@@ -427,6 +427,12 @@ void Vt102Emulation::updateTitle()
     _pendingTitleUpdates.clear();
 }
 
+void Vt102Emulation::discardPendingTitleUpdates()
+{
+    _titleUpdateTimer->stop();
+    _pendingTitleUpdates.clear();
+}
+
 // Interpreting Codes ---------------------------------------------------------
 
 /*
@@ -751,9 +757,9 @@ void Vt102Emulation::processToken(int token, wchar_t p, int q)
 
     //Note about mouse modes:
     //There are four mouse modes which xterm-compatible terminals can support - 1000,1001,1002,1003
-    //Konsole currently supports mode 1000 (basic mouse press and release) and mode 1002 (dragging the mouse).
-    //TODO:  Implementation of mouse modes 1001 (something called highlight tracking) and
-    //1003 (a slight variation on dragging the mouse)
+    //Konsole currently supports mode 1000 (basic mouse press and release), mode 1002
+    //(dragging the mouse), and mode 1003 (all mouse movement).
+    //TODO: Implementation of mouse mode 1001 (something called highlight tracking).
     //
 
     case TY_CSI_PR('h', 1000) :          setMode      (MODE_Mouse1000); break; //XTERM
@@ -962,9 +968,15 @@ void Vt102Emulation::sendMouseEvent( int cb, int cx, int cy , int eventType )
     if (cb >= 4)
       cb += 0x3c;
 
-    //Mouse motion handling
-    if ((getMode(MODE_Mouse1002) || getMode(MODE_Mouse1003)) && eventType == 1)
+    // Mouse motion handling. Mode 1002 reports drag motion only, while
+    // mode 1003 reports every movement, including moves with no button down.
+    if (eventType == 1) {
+      const bool buttonIsDown = cb >= 0 && cb <= 2;
+      if (!getMode(MODE_Mouse1003) && !(getMode(MODE_Mouse1002) && buttonIsDown))
+        return;
+
       cb += 0x20; //add 32 to signify motion event
+    }
 
     char command[40];
     command[0] = '\0';
@@ -1029,6 +1041,23 @@ void Vt102Emulation::sendText( const QString& text )
     sendKeyEvent(&event, false); // expose as a big fat keypress event
   }
 }
+void Vt102Emulation::sendTextSynthetic( const QString& text )
+{
+  if (text.isEmpty())
+    return;
+
+  QKeyEvent event(QEvent::KeyPress,
+                  0,
+                  Qt::NoModifier,
+                  text);
+  // The bool is sendKeyEvent()'s `fromPaste`, whose ONLY effect is to skip the
+  // outputFromKeypressEvent() emission (see the guard in sendKeyEvent) -- i.e.
+  // it means "do not scroll the view to the bottom for this input". Passing it
+  // here is the whole point: the bytes go out exactly as sendText() would send
+  // them, but a scrolled-back viewport stays where the user put it.
+  sendKeyEvent(&event, true);
+}
+
 QKeyEvent * Vt102Emulation::remapKeyModifiersForMac(QKeyEvent *event) {
   Qt::KeyboardModifiers modifiers = event->modifiers();
 
@@ -1308,6 +1337,7 @@ void Vt102Emulation::resetModes()
 
 void Vt102Emulation::setMode(int m)
 {
+  bool wasSet = _currentModes.mode[m];
   _currentModes.mode[m] = true;
   switch (m)
   {
@@ -1329,6 +1359,10 @@ void Vt102Emulation::setMode(int m)
 
     break;
 
+    case MODE_Cursor:
+        if (!wasSet) emit cursorVisibilityChanged(true);
+    break;
+
     case MODE_AppScreen : _screen[1]->clearSelection();
                           setScreen(1);
                           emit programAlternateScreenChanged(true);
@@ -1343,6 +1377,7 @@ void Vt102Emulation::setMode(int m)
 
 void Vt102Emulation::resetMode(int m)
 {
+  bool wasSet = _currentModes.mode[m];
   _currentModes.mode[m] = false;
   switch (m)
   {
@@ -1359,6 +1394,10 @@ void Vt102Emulation::resetMode(int m)
 
     case MODE_BracketedPaste:
         emit programBracketedPasteModeChanged(false);
+    break;
+
+    case MODE_Cursor:
+        if (wasSet) emit cursorVisibilityChanged(false);
     break;
 
     case MODE_AppScreen :

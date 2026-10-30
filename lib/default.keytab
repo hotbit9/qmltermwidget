@@ -30,7 +30,9 @@ key Backtab     -Ansi  : "\t"
 key Return-Shift-NewLine : "\r"
 key Return-Shift+NewLine : "\r\n"
 
-key Return+Shift         : "\EOM"
+# Shift+Return emits LF (0x0A) for multi-line input in TUIs like Claude Code -
+# plain Return still emits CR/CRLF. See lib/kb-layouts/default.keytab for rationale.
+key Return+Shift         : "\n"
 
 # Backspace and Delete codes are preserving CTRL-H.
 

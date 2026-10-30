@@ -32,6 +32,21 @@ namespace Konsole {
 enum class PtyExitStatus { NormalExit, CrashExit };
 
 /**
+ * Default row cap for captureRenderedScrollback().
+ *
+ * Declared here, in the one header both Session.h and PersistentPty.h already
+ * include, because PersistentPty::captureRenderedScrollback() is a thin forwarder
+ * to Session's and the two default arguments MUST agree: the no-argument callers
+ * (PersistentPty::_emitSnapshotPush, DaemonClient's attach path) bind
+ * PersistentPty's default, so editing only Session's would silently do nothing.
+ *
+ * Not the real ceiling. The capture also enforces a 14 MB byte budget that clips
+ * from the OLDEST end, and on-disk persistence deliberately overrides this with
+ * 200000 (Session::captureRenderedScrollbackForPersist).
+ */
+inline constexpr int kDefaultRenderedScrollbackRows = 10000;
+
+/**
  * Abstract interface for terminal PTY backends.
  *
  * Pty implements this using a local KPtyProcess.

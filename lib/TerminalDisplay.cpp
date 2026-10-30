@@ -25,12 +25,21 @@
 
 // C++
 #include <cmath>
+#include <cstdio>
 
 // Qt
 #include <QAbstractButton>
 #include <QApplication>
 #include <QGuiApplication>
 #include <QQuickWindow>
+// GPU text-rendering (Phase 1 scaffold + Phase 2a text): scene-graph node types
+// + the marker-file flag check.
+#include <QSGNode>
+#include <QSGRectangleNode>
+#include <QSGTextNode>
+#include <QQuickWindow>
+#include <QTextLayout>
+#include <QTextOption>
 #include <QBoxLayout>
 #include <QClipboard>
 #include <QKeyEvent>
@@ -234,6 +243,12 @@ unsigned short Konsole::vt100_graphics[32] =
 
 void TerminalDisplay::fontChange(const QFont&)
 {
+  // m_font (and therefore every glyph advance) just changed: font, zoom or line
+  // spacing. fontChange() is the single funnel for all m_font mutations
+  // (setVTFont() assigns m_font then calls fontChange()), so clearing here is the
+  // one and only invalidation point for the per-codepoint advance cache.
+  clearAdvanceCache();
+
   QFontMetrics fm(font());
   _fontHeight = fm.height() + _lineSpacing;
 
@@ -255,8 +270,19 @@ void TerminalDisplay::fontChange(const QFont&)
 
   const double headway = std::abs(static_cast<double>(_fontWidth) - maxAdvance);
 
+  // Headroom: nudge the integer cell width up by 1px when the true (fractional)
+  // max advance sits just above the rounded width, so fractional advances do not
+  // accumulate into overlap on macOS. Record the exact bump as the run-break
+  // slack (_cellAdvanceSlack): charAdvance() returns the integer-truncated glyph
+  // advance, so after this bump an ordinary monospace glyph measures
+  // _fontWidth-1; the run-break "narrow/wide" tests must tolerate precisely this
+  // 1px so ordinary cells still merge into a single run (else runs == cell count
+  // and consolidation collapses — the GPU path's dominant cost). See
+  // advanceIsNarrow()/advanceIsWide().
+  _cellAdvanceSlack = 0;
   if (headway > 0.0001 && headway <= 0.5) {
     _fontWidth += 1;
+    _cellAdvanceSlack = 1;
   }
 
   _fixedFont = true;
@@ -275,6 +301,14 @@ void TerminalDisplay::fontChange(const QFont&)
 
   if (_fontWidth < 1)
     _fontWidth=1;
+
+  // GPU text path: per-glyph absolute letter spacing that pulls each glyph's
+  // NATURAL advance up to the integer cell width _fontWidth, so the GPU layout
+  // tracks the monospace grid instead of drifting left ~0.6px/cell (maxAdvance is
+  // the representative fractional advance computed above; _fontWidth is now final,
+  // including the +1 headroom bump). Clamp ≥0: never pull a (rare) wider-than-cell
+  // representative glyph in, which would overlap. See _gpuLetterSpacing in header.
+  _gpuLetterSpacing = qMax(0.0, static_cast<double>(_fontWidth) - maxAdvance);
 
   _fontAscent = fm.ascent();
 
@@ -349,6 +383,23 @@ void TerminalDisplay::setItalicEnabled(bool value)
     if (_italicEnabled != value) {
         _italicEnabled = value;
         emit italicEnabledChanged();
+    }
+}
+
+// Per-instance retro flag (bound from QML to the profile's
+// FontManager.lowResolutionFont). Flipping it on a LIVE tab changes which
+// renderer this pane uses (GPU distance-field vs legacy QPainter), so we must
+// force a fresh updatePaintNode() to perform the node-family swap. update()
+// marks the item content dirty (QQuickPaintedItem::update(contentsRect())),
+// which schedules exactly that. Cheap no-op when the value is unchanged.
+// GUI-thread only (QML property write); the swap itself happens later on the
+// render thread inside updatePaintNode(), where _lowResolutionFont is read.
+void TerminalDisplay::setLowResolutionFont(bool value)
+{
+    if (_lowResolutionFont != value) {
+        _lowResolutionFont = value;
+        emit lowResolutionFontChanged();
+        update(); // re-trigger updatePaintNode() so the renderer follows the profile
     }
 }
 
@@ -469,6 +520,25 @@ TerminalDisplay::TerminalDisplay(QQuickItem *parent)
   connect(_blinkTimer, SIGNAL(timeout()), this, SLOT(blinkEvent()));
   _blinkCursorTimer   = new QTimer(this);
   connect(_blinkCursorTimer, SIGNAL(timeout()), this, SLOT(blinkCursorEvent()));
+
+  // Debounce the clickable-hotspot filter pass: updateImage() restarts this on
+  // every output flush; it fires once after output settles so a burst of N
+  // flushes collapses to ONE processFilters(). Parented to this for cleanup.
+  _filterUpdateTimer = new QTimer(this);
+  _filterUpdateTimer->setSingleShot(true);
+  _filterUpdateTimer->setInterval(120);
+  connect(_filterUpdateTimer, &QTimer::timeout, this, &TerminalDisplay::processFilters);
+
+  // Coalesce rapid scroll ticks (see _scrollRepaintTimer in the header). 0ms
+  // single-shot: a burst of valueChanged() ticks collapses to one updateImage()
+  // at the settled (final) scroll position. Parented to this for cleanup.
+  _scrollRepaintTimer = new QTimer(this);
+  _scrollRepaintTimer->setSingleShot(true);
+  _scrollRepaintTimer->setInterval(0);
+  connect(_scrollRepaintTimer, &QTimer::timeout, this, &TerminalDisplay::scrollRepaintTimeout);
+
+  // Per-codepoint advance cache starts empty (sentinel -1 == not computed).
+  clearAdvanceCache();
 
   setUsesMouse(true);
   setBracketedPasteMode(false);
@@ -941,17 +1011,30 @@ void TerminalDisplay::drawCharacters(QPainter& painter,
 
     painter.setFont(font());
 
+    // Pin glyph advances to the integer cell grid, exactly like the GPU path
+    // (see the _gpuLetterSpacing use in buildGpuNodes). Since run consolidation
+    // (the +1px slack fix in walkVisibleRuns) the legacy path draws LONG
+    // multi-cell runs as one string; on a font with fractional natural
+    // advances the glyphs inside the run fall behind the grid by
+    // (_fontWidth - advance) per cell, so the drawn text detaches from the
+    // grid-aligned cursor — a blank gap before the cursor that GROWS as the
+    // line lengthens. The spacing pulls every glyph's advance up to
+    // _fontWidth, same as the GPU compensation; 0 for integer-advance fonts.
+    const qreal wantLetterSpacing = _gpuLetterSpacing > 0.0 ? _gpuLetterSpacing : 0.0;
+
     QFont font = painter.font();
     if (    font.bold() != useBold
          || font.underline() != useUnderline
          || font.italic() != useItalic
          || font.strikeOut() != useStrikeOut
-         || font.overline() != useOverline) {
+         || font.overline() != useOverline
+         || font.letterSpacing() != wantLetterSpacing) {
        font.setBold(useBold);
        font.setUnderline(useUnderline);
        font.setItalic(useItalic);
        font.setStrikeOut(useStrikeOut);
        font.setOverline(useOverline);
+       font.setLetterSpacing(QFont::AbsoluteSpacing, wantLetterSpacing);
        painter.setFont(font);
     }
 
@@ -1215,6 +1298,17 @@ void TerminalDisplay::processFilters()
     update( preUpdateHotSpots | postUpdateHotSpots );
 }
 
+void TerminalDisplay::flushPendingFilters()
+{
+    // If updateImage() scheduled a debounced filter pass that hasn't run yet,
+    // run it synchronously now so the caller reads fresh hotspots. Cheap no-op
+    // when nothing is pending.
+    if (_filterUpdateTimer && _filterUpdateTimer->isActive()) {
+        _filterUpdateTimer->stop();
+        processFilters();
+    }
+}
+
 void TerminalDisplay::updateImage()
 {
   if ( !_screenWindow )
@@ -1264,6 +1358,10 @@ void TerminalDisplay::updateImage()
   char *dirtyMask = new char[columnsToUpdate+2];
   QRegion dirtyRegion;
 
+  // Per-cell advances come from charAdvance() (per-codepoint cache, invalidated
+  // in fontChange()), so no per-update QFontMetrics is needed here. The per-line
+  // _fixedFont toggle below only swaps the PAINTER font; cached advances stay
+  // correct across all lines because m_font is invariant for the whole update.
   for (y = 0; y < linesToUpdate; ++y)
   {
     const Character*       currentLine = &_image[y*this->_columns];
@@ -1284,7 +1382,6 @@ void TerminalDisplay::updateImage()
         }
     }
 
-    QFontMetrics fm(font());
     if (!_resizing) // not while _resizing, we're expecting a paintEvent
     for (x = 0; x < columnsToUpdate; ++x)
     {
@@ -1304,9 +1401,13 @@ void TerminalDisplay::updateImage()
         disstrU[p++] = c; //fontMap(c);
         bool lineDraw = isLineChar(newLine[x+0]);
         bool doubleWidth = (x+1 == columnsToUpdate) ? false : (newLine[x+1].character == 0);
-        int charWidth = fm.horizontalAdvance(QChar(c));
-        bool bigWidth = _fixedFont && !doubleWidth && charWidth > _fontWidth;
-        bool smallWidth = _fixedFont && charWidth < _fontWidth;
+        int charWidth = charAdvance(c);
+        // Slack-tolerant run-break width gates (see advanceIsNarrow/advanceIsWide
+        // and fontChange()'s _cellAdvanceSlack): tolerate the 1px integer-rounding
+        // headroom so ordinary monospace cells coalesce into one run instead of
+        // breaking per-cell.
+        bool bigWidth = _fixedFont && !doubleWidth && advanceIsWide(charWidth);
+        bool smallWidth = _fixedFont && advanceIsNarrow(charWidth);
         cr = newLine[x].rendition;
         _clipboard = newLine[x].backgroundColor;
         if (newLine[x].foregroundColor != cf) cf = newLine[x].foregroundColor;
@@ -1319,9 +1420,9 @@ void TerminalDisplay::updateImage()
                 continue; // Skip trailing part of multi-col chars.
 
             bool nextIsDoubleWidth = (x+len+1 == columnsToUpdate) ? false : (newLine[x+len+1].character == 0);
-            int nxtCharWidth = fm.horizontalAdvance(QChar(newLine[x+len].character));
-            bool nextIsbigWidth = _fixedFont && !nextIsDoubleWidth && nxtCharWidth > _fontWidth;
-            bool nextIsSmallWidth = _fixedFont && newLine[x+len].character && nxtCharWidth < _fontWidth;
+            int nxtCharWidth = charAdvance(newLine[x+len].character);
+            bool nextIsbigWidth = _fixedFont && !nextIsDoubleWidth && advanceIsWide(nxtCharWidth);
+            bool nextIsSmallWidth = _fixedFont && newLine[x+len].character && advanceIsNarrow(nxtCharWidth);
 
             if (ch.foregroundColor != cf ||
                 ch.backgroundColor != _clipboard ||
@@ -1413,7 +1514,12 @@ void TerminalDisplay::updateImage()
   delete[] dirtyMask;
   delete[] disstrU;
 
-  processFilters();
+  // Debounce the filter pass: a burst of output flushes restarts the timer so
+  // the expensive whole-screen PlainTextDecode + 2 regex passes runs ONCE after
+  // output settles. Any code path that consumes hotspots forces an early
+  // synchronous pass via flushPendingFilters(), so this never leaves a click /
+  // hover stale.
+  _filterUpdateTimer->start();
 }
 
 void TerminalDisplay::showResizeNotification()
@@ -1619,6 +1725,10 @@ void TerminalDisplay::paint(QPainter *painter)
     }
     drawInputMethodPreeditString(*painter,preeditRect());
     paintFilters(*painter);
+
+    // Emit after paint completes so ShaderEffectSource/burn-in captures
+    // the freshly rendered FBO, not stale pre-paint content.
+    emit imagePainted();
 }
 
 // qtermwidget upstream version, might be useful for reference.
@@ -1890,8 +2000,23 @@ QRect TerminalDisplay::calculateTextArea(int topLeftX, int topLeftY, int startCo
                _fontHeight};
 }
 
-void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
+// Per-style run assembly shared by the legacy (QPainter) drawContents() and the
+// GPU (scene-graph) buildGpuNodes(). This is a verbatim lift of the original
+// drawContents() cell-walk: same clamping, same buffer sizing, same
+// extended/combining-char expansion, same run-break predicate (which mutates
+// _fixedFont-derived flags and reads charAdvance()), same wide-char trailing-cell
+// adjustment, and the same double-height line skip. Each maximal run is handed to
+// 'emit' fully formed; the two renderers diverge only in how they DRAW a run, not
+// in how runs are formed. const: it reads _image / _lineProperties and emits;
+// the per-run _fixedFont toggle the legacy loop used purely to bias
+// calculateTextArea() is folded into runTextArea() (via TextRun::lineDraw), so no
+// member mutation happens here.
+void TerminalDisplay::walkVisibleRuns(const QRect& rect,
+                                      const std::function<void(const TextRun&)>& emitRun) const
 {
+  if(!_image)
+      return;
+
   QPoint tL  = contentsRect().topLeft();
   int    tLx = tL.x();
   int    tLy = tL.y();
@@ -1901,10 +2026,8 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
   int rlx = qMin(_usedColumns-1, qMax(0,(rect.right()  - tLx - _leftMargin ) / _fontWidth));
   int rly = qMin(_usedLines-1,   qMax(0,(rect.bottom() - tLy - _topMargin  ) / _fontHeight));
 
-  if(!_image)
-      return;
-
-  QFontMetrics fm(m_font);
+  // Per-cell advances come from charAdvance() (per-codepoint cache), so no
+  // per-frame QFontMetrics is needed here on the render thread.
   const int numberOfColumns = _usedColumns;
   std::wstring unistr;
   unistr.reserve(numberOfColumns);
@@ -1955,10 +2078,17 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
 
       bool lineDraw = isLineChar(_image[loc(x,y)]);
       bool doubleWidth = (_image[ qMin(loc(x,y)+1,_imageSize) ].character == 0);
-      int charWidth = fm.horizontalAdvance(QChar(c));
+      int charWidth = charAdvance(c);
       bool bigWidth = _fixedFont && !doubleWidth && charWidth > _fontWidth;
       bool tooWide = bigWidth && charWidth >= 2 * _fontWidth;
-      bool smallWidth = _fixedFont && c && charWidth < _fontWidth;
+      // Run-break width gates (slack-tolerant): a glyph forces its own run only
+      // when its advance differs from the cell by MORE than the rounding headroom
+      // (advanceIsNarrow/advanceIsWide). Strict `< _fontWidth` would read every
+      // ordinary cell as narrow on macOS (charAdvance == _fontWidth-1) and break
+      // per-cell. `bigWidth`/`tooWide` above stay STRICT — they drive the clamp-
+      // draw, not just consolidation.
+      bool breakSmall = _fixedFont && c && advanceIsNarrow(charWidth);
+      bool breakBig   = _fixedFont && !doubleWidth && advanceIsWide(charWidth);
       CharacterColor currentForeground = _image[loc(x,y)].foregroundColor;
       CharacterColor currentBackground = _image[loc(x,y)].backgroundColor;
       quint8 currentRendition = _image[loc(x,y)].rendition;
@@ -1971,10 +2101,10 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
              _image[loc(x+len,y)].backgroundColor == currentBackground &&
              _image[loc(x+len,y)].rendition == currentRendition &&
              (nxtDoubleWidth = (_image[qMin(loc(x+len,y)+1,_imageSize)].character == 0)) == doubleWidth &&
-             !smallWidth &&
-             !(_fixedFont && (nxtC = _image[loc(x+len,y)].character) && (nxtCharWidth = fm.horizontalAdvance(QChar(nxtC))) < _fontWidth) &&
-             !bigWidth &&
-             !(_fixedFont && !nxtDoubleWidth && nxtC && nxtCharWidth > _fontWidth) &&
+             !breakSmall &&
+             !(_fixedFont && (nxtC = _image[loc(x+len,y)].character) && advanceIsNarrow(nxtCharWidth = charAdvance(nxtC))) &&
+             !breakBig &&
+             !(_fixedFont && !nxtDoubleWidth && nxtC && advanceIsWide(nxtCharWidth)) &&
              isLineChar(_image[loc(x+len,y)]) == lineDraw) // Assignment!
       {
         c = _image[loc(x+len,y)].character;
@@ -2012,63 +2142,88 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
       if ((x+len < _usedColumns) && (!_image[loc(x+len,y)].character))
         len++; // Adjust for trailing part of multi-column character
 
-            bool save__fixedFont = _fixedFont;
-         if (lineDraw)
-            _fixedFont = false;
-         unistr.resize(p);
+      unistr.resize(p);
 
-         // Create a text scaling matrix for double width and double height lines.
-         QTransform textScale;
+      TextRun run;
+      run.column       = x;
+      run.line         = y;
+      run.length       = len;
+      run.text         = unistr;
+      run.style        = &_image[loc(x,y)];
+      run.tooWide      = tooWide;
+      run.lineDraw     = lineDraw;
+      run.lineProperty = (y < _lineProperties.size()) ? _lineProperties[y] : LINE_DEFAULT;
+      emitRun(run);
 
-         if (y < _lineProperties.size())
-         {
-            if (_lineProperties[y] & LINE_DOUBLEWIDTH)
-                textScale.scale(2,1);
+      if (y < _lineProperties.size()-1)
+      {
+         //double-height _lines are represented by two adjacent _lines
+         //containing the same characters
+         //both _lines will have the LINE_DOUBLEHEIGHT attribute.
+         //If the current line has the LINE_DOUBLEHEIGHT attribute,
+         //we can therefore skip the next line
+         if (_lineProperties[y] & LINE_DOUBLEHEIGHT)
+             y++;
+      }
 
-            if (_lineProperties[y] & LINE_DOUBLEHEIGHT)
-                textScale.scale(1,2);
-         }
-
-         //Apply text scaling matrix.
-         paint.setWorldTransform(textScale, true);
-
-         //calculate the area in which the text will be drawn
-         QRect textArea = calculateTextArea(tLx, tLy, x, y, len);
-
-         //move the calculated area to take account of scaling applied to the painter.
-         //the position of the area from the origin (0,0) is scaled
-         //by the opposite of whatever
-         //transformation has been applied to the painter.  this ensures that
-         //painting does actually start from textArea.topLeft()
-         //(instead of textArea.topLeft() * painter-scale)
-         textArea.moveTopLeft( textScale.inverted().map(textArea.topLeft()) );
-
-         //paint text fragment
-         drawTextFragment(paint,
-                          textArea,
-                          unistr,
-                          &_image[loc(x,y)],
-                          tooWide);
-
-         _fixedFont = save__fixedFont;
-
-         //reset back to single-width, single-height _lines
-         paint.setWorldTransform(textScale.inverted(), true);
-
-         if (y < _lineProperties.size()-1)
-         {
-            //double-height _lines are represented by two adjacent _lines
-            //containing the same characters
-            //both _lines will have the LINE_DOUBLEHEIGHT attribute.
-            //If the current line has the LINE_DOUBLEHEIGHT attribute,
-            //we can therefore skip the next line
-            if (_lineProperties[y] & LINE_DOUBLEHEIGHT)
-                y++;
-         }
-
-        x += len - 1;
+      x += len - 1;
     }
   }
+}
+
+// Logical-pixel area for a run, mirroring calculateTextArea(0,0,column,line,
+// length) with the legacy per-run line-draw override folded in: the original
+// loop temporarily set _fixedFont = false for line-draw runs purely so this
+// area calc takes the non-fixed-font branch. contentsRect().topLeft() is always
+// (0,0) here, so the topLeftX/topLeftY terms drop out.
+QRect TerminalDisplay::runTextArea(const TextRun& run) const
+{
+  const bool effFixedFont = run.lineDraw ? false : _fixedFont;
+  const int left  = effFixedFont ? _fontWidth * run.column
+                                  : textWidth(0, run.column, run.line);
+  const int top   = _fontHeight * run.line;
+  const int width = effFixedFont ? _fontWidth * run.length
+                                  : textWidth(run.column, run.length, run.line);
+  return { _leftMargin + left, _topMargin + top, width, _fontHeight };
+}
+
+void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
+{
+  // Legacy software renderer: walk runs (shared) and draw each via QPainter,
+  // preserving the original DECDWL/DECDHL world-transform sequence exactly.
+  walkVisibleRuns(rect, [&](const TextRun& run)
+  {
+     // Create a text scaling matrix for double width and double height lines.
+     QTransform textScale;
+     if (run.lineProperty & LINE_DOUBLEWIDTH)
+         textScale.scale(2,1);
+     if (run.lineProperty & LINE_DOUBLEHEIGHT)
+         textScale.scale(1,2);
+
+     //Apply text scaling matrix.
+     paint.setWorldTransform(textScale, true);
+
+     //calculate the area in which the text will be drawn
+     QRect textArea = runTextArea(run);
+
+     //move the calculated area to take account of scaling applied to the painter.
+     //the position of the area from the origin (0,0) is scaled
+     //by the opposite of whatever
+     //transformation has been applied to the painter.  this ensures that
+     //painting does actually start from textArea.topLeft()
+     //(instead of textArea.topLeft() * painter-scale)
+     textArea.moveTopLeft( textScale.inverted().map(textArea.topLeft()) );
+
+     //paint text fragment
+     drawTextFragment(paint,
+                      textArea,
+                      run.text,
+                      run.style,
+                      run.tooWide);
+
+     //reset back to single-width, single-height _lines
+     paint.setWorldTransform(textScale.inverted(), true);
+  });
 }
 
 void TerminalDisplay::blinkEvent()
@@ -2154,20 +2309,57 @@ void TerminalDisplay::updateImageSize()
     delete[] oldimg;
   }
 
-  if (_screenWindow)
-      _screenWindow->setWindowLines(_lines);
+  const bool shouldFreezeScreenWindowNow =
+      _screenWindow &&
+      !_screenWindowResizeFrozen &&
+      m_session &&
+      oldlin > 1 &&
+      oldcol > 1 &&
+      m_session->shouldDeferResize(_lines, _columns);
+
+  if (shouldFreezeScreenWindowNow)
+      setScreenWindowResizeFrozen(true);
+
+  if (_screenWindow) {
+      if (!_screenWindowResizeFrozen)
+          _screenWindow->setWindowLines(_lines);
+  }
 
   _resizing = (oldlin!=_lines) || (oldcol!=_columns);
 
   if ( _resizing )
   {
       showResizeNotification();
-    _lastEmittedHeight = _contentHeight;
-    _lastEmittedWidth = _contentWidth;
-    emit changedContentSizeSignal(_contentHeight, _contentWidth); // expose resizeEvent
+      emitCurrentSizeIfActive();
   }
 
   _resizing = false;
+}
+
+void TerminalDisplay::setScreenWindowResizeFrozen(bool frozen)
+{
+    if (_screenWindowResizeFrozen == frozen)
+        return;
+
+    _screenWindowResizeFrozen = frozen;
+
+    if (!frozen)
+        applyCurrentScreenWindowSize();
+}
+
+void TerminalDisplay::applyCurrentScreenWindowSize()
+{
+    if (!_screenWindow)
+        return;
+
+    _screenWindow->setWindowLines(_lines);
+
+    if (isVisible()) {
+        updateImage();
+        processFilters();
+    } else if (_sessionSizeActive) {
+        scheduleVisibleRepaint();
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2181,6 +2373,10 @@ void TerminalDisplay::scrollBarPositionChanged(int)
   if ( !_screenWindow )
       return;
 
+  // Land the MODEL at the new position on every tick: scrollTo()/setTrackOutput()
+  // are cheap and must run per tick so the final position is correct regardless
+  // of how the burst is coalesced. The QML scrollbar notification is cheap too,
+  // so keep it live per tick.
   _screenWindow->scrollTo( _scrollBar->value() );
 
   // if the thumb has been moved to the bottom of the _scrollBar then set
@@ -2190,10 +2386,31 @@ void TerminalDisplay::scrollBarPositionChanged(int)
   const bool atEndOfOutput = (_scrollBar->value() == _scrollBar->maximum());
   _screenWindow->setTrackOutput( atEndOfOutput );
 
-  updateImage();
-
   // QMLTermWidget: notify qml side of the change only when needed.
   emit scrollbarValueChanged();
+
+  // Coalesce the EXPENSIVE repaint. A trackpad/wheel fling emits many ticks per
+  // displayed frame; running a full updateImage() (cell-diff marks every shifted
+  // line dirty -> drawContents re-shapes the whole grid) per tick is the scroll
+  // CPU cost. Restart a 0ms single-shot timer instead, so a burst collapses to
+  // ONE updateImage() once the burst settles, at the final (already-applied)
+  // model position. scrollRepaintTimeout() guarantees that final frame is never
+  // dropped. Output/keystroke-driven updateImage() stays immediate (those callers
+  // invoke updateImage() directly, not through here); the cursor-blink repaint
+  // (blinkCursorEvent) is a separate path and is unaffected.
+  _scrollRepaintPending = true;
+  _scrollRepaintTimer->start();
+}
+
+void TerminalDisplay::scrollRepaintTimeout()
+{
+  // Burst settled: paint exactly once at the final scroll position. Always run
+  // updateImage() when a repaint is pending so the settled frame is captured and
+  // the downstream burn-in / imagePainted re-arm sees the correct final image.
+  if (!_scrollRepaintPending)
+      return;
+  _scrollRepaintPending = false;
+  updateImage();
 }
 
 void TerminalDisplay::setScroll(int cursor, int slines)
@@ -2250,6 +2467,11 @@ void TerminalDisplay::setScrollBarPosition(QTermWidget::ScrollBarPosition positi
 
 void TerminalDisplay::mousePressEvent(QMouseEvent* ev)
 {
+  // A press starts a fresh motion baseline: the next drag-motion report must
+  // always be emitted even if it lands on the cell where the previous gesture's
+  // motion ended (see _lastMouseMoveCell coalescing in mouseMoveEvent).
+  _lastMouseMoveCell = QPoint(-1, -1);
+
   if ( _possibleTripleClick && (ev->button()==Qt::LeftButton) ) {
     mouseTripleClickEvent(ev);
     return;
@@ -2272,6 +2494,31 @@ void TerminalDisplay::mousePressEvent(QMouseEvent* ev)
 
   if ( ev->button() == Qt::LeftButton)
   {
+    // iTerm2-style Option+click cursor positioning: send arrow-key escapes
+    // so any line editor (readline, Claude CLI prompt, etc.) moves its caret
+    // to the clicked cell. Only fires when mouse reporting is OFF
+    // (_mouseMarks == true) so TUIs with their own mouse handling
+    // (e.g. vim with `:set mouse=a`) keep working unmodified. Bare Option
+    // only — any other modifier falls through to the normal selection path.
+    // Skipped while the user has scrolled into scrollback so a click on
+    // historical content still starts a normal selection.
+    if (_mouseMarks
+        && ev->modifiers() == Qt::AltModifier
+        && _scrollBar->value() == _scrollBar->maximum())
+    {
+      const QPoint cursorPos = _screenWindow->cursorPosition();
+      const int cols = _columns > 0 ? _columns : 1;
+      const int delta = (charLine - cursorPos.y()) * cols
+                      + (charColumn - cursorPos.x());
+      if (delta != 0)
+      {
+        const char* seq = (delta > 0) ? "\033[C" : "\033[D";
+        const QByteArray payload = QByteArray(seq, 3).repeated(qAbs(delta));
+        emit sendStringToEmu(payload.constData());
+      }
+      return; // consume — do not start a selection
+    }
+
     _lineSelectionMode = false;
     _wordSelectionMode = false;
 
@@ -2333,6 +2580,7 @@ void TerminalDisplay::mousePressEvent(QMouseEvent* ev)
 
 QList<QAction*> TerminalDisplay::filterActions(const QPoint& position)
 {
+  flushPendingFilters(); // consumer: ensure hotspots are fresh
   int charLine, charColumn;
   getCharacterPosition(position,charLine,charColumn);
 
@@ -2343,6 +2591,7 @@ QList<QAction*> TerminalDisplay::filterActions(const QPoint& position)
 
 int TerminalDisplay::hotSpotTypeAt(int x, int y)
 {
+    flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
@@ -2351,18 +2600,55 @@ int TerminalDisplay::hotSpotTypeAt(int x, int y)
 
 bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
 {
+    flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot) {
+        // For URL hotspots, try to reconstruct multi-line URLs before activating
+        if (spot->type() == Filter::HotSpot::Link) {
+            QString fullUrl = reconstructMultiLineUrl(spot);
+            if (!fullUrl.isEmpty()) {
+                auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
+                if (reSpot && !reSpot->capturedTexts().isEmpty() && fullUrl != reSpot->capturedTexts().first()) {
+                    // The URL spans multiple lines — handle directly
+                    if (action == QLatin1String("copy-action")) {
+                        QApplication::clipboard()->setText(fullUrl);
+                        return true;
+                    }
+                    if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
+                        if (!fullUrl.contains(QLatin1String("://")))
+                            fullUrl.prepend(QLatin1String("http://"));
+                        QDesktopServices::openUrl(QUrl(fullUrl));
+                        return true;
+                    }
+                }
+            }
+        }
         spot->activate(action);
         return true;
+    }
+
+    // No hotspot at click position — try URL continuation reconstruction
+    QString contUrl = reconstructUrlFromContinuation(charLine, charColumn);
+    if (!contUrl.isEmpty()) {
+        if (action == QLatin1String("copy-action")) {
+            QApplication::clipboard()->setText(contUrl);
+            return true;
+        }
+        if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
+            if (!contUrl.contains(QLatin1String("://")))
+                contUrl.prepend(QLatin1String("http://"));
+            QDesktopServices::openUrl(QUrl(contUrl));
+            return true;
+        }
     }
     return false;
 }
 
 QString TerminalDisplay::hotSpotFilePathAt(int x, int y)
 {
+    flushPendingFilters(); // consumer (Mac file-open): ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
@@ -2373,16 +2659,190 @@ QString TerminalDisplay::hotSpotFilePathAt(int x, int y)
     return QString();
 }
 
+// Read non-whitespace text from a screen line starting at startCol.
+// Returns the trimmed text (no trailing spaces).
+static QString readLineText(const Character* image, int columns, int line, int startCol)
+{
+    if (!image || startCol >= columns)
+        return QString();
+
+    const Character* lineStart = image + line * columns;
+    QString result;
+    result.reserve(columns - startCol);
+
+    int lastNonSpace = startCol - 1;
+    for (int col = startCol; col < columns; ++col) {
+        wchar_t wc = lineStart[col].character;
+        if (wc == 0)
+            break;
+        result += QChar((uint)wc);
+        if (wc != L' ')
+            lastNonSpace = col;
+    }
+
+    // Trim trailing spaces
+    int len = lastNonSpace - startCol + 1;
+    if (len <= 0)
+        return QString();
+    return result.left(len);
+}
+
+// Check if a line of text looks like a URL continuation
+// (no spaces, starts with a URL-valid character).
+static bool isUrlContinuation(const QString& line)
+{
+    if (line.isEmpty())
+        return false;
+    // Spaces in the middle mean it's not a URL
+    if (line.contains(QLatin1Char(' ')))
+        return false;
+    QChar first = line.at(0);
+    return first == QLatin1Char('/') || first == QLatin1Char('?') ||
+           first == QLatin1Char('&') || first == QLatin1Char('#') ||
+           first == QLatin1Char('%') || first == QLatin1Char('.') ||
+           first == QLatin1Char('-') || first == QLatin1Char('~') ||
+           first == QLatin1Char('=') || first == QLatin1Char('+') ||
+           first.isLetterOrNumber();
+}
+
+// Reconstruct a URL that a program soft-wrapped across multiple terminal lines
+// by inserting real newline characters (LINE_WRAPPED is NOT set).
+// Reads raw screen content from adjacent lines instead of relying on hotspots,
+// since the URL regex only matches lines starting with a protocol/www prefix.
+QString TerminalDisplay::reconstructMultiLineUrl(Filter::HotSpot* spot) const
+{
+    auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
+    if (!reSpot || reSpot->capturedTexts().isEmpty())
+        return QString();
+
+    QString text = UrlFilter::trimUrlBoundary(reSpot->capturedTexts().first());
+
+    // Only attempt multi-line reconstruction for URL hotspots
+    if (!text.startsWith(QLatin1String("http://")) &&
+        !text.startsWith(QLatin1String("https://")) &&
+        !text.startsWith(QLatin1String("www.")))
+        return text;
+
+    if (!_screenWindow || !_image)
+        return text;
+
+    int spotLine = spot->startLine();
+    int spotCol  = spot->startColumn();
+    int totalLines = _screenWindow->windowLines();
+
+    // The URL hotspot text may not extend to the end of the line
+    // (the regex trims trailing punctuation). Use the raw screen text
+    // for the first line too, but only if it's wider.
+    QString firstLineRaw = readLineText(_image, _columns, spotLine, spotCol);
+
+    // Start with the hotspot text (it's regex-validated)
+    QString result = text;
+
+    // If the raw line has more non-space characters beyond the hotspot end,
+    // and they look like URL characters, include them
+    const QString firstLineCandidate = UrlFilter::trimUrlBoundary(firstLineRaw);
+    if (firstLineCandidate.length() > text.length()) {
+        QString extra = firstLineCandidate.mid(text.length());
+        if (!extra.contains(QLatin1Char(' '))) {
+            result = firstLineCandidate;
+        }
+    }
+
+    // Scan forward: read raw screen content from subsequent lines.
+    // Continuation lines may start at a different column than the URL head
+    // (e.g., column 0 when a program like Claude CLI wraps a long URL).
+    for (int line = spotLine + 1; line < totalLines; ++line) {
+        const Character* lineChars = _image + line * _columns;
+        // Find the first non-space character on this line
+        int lineStartCol = -1;
+        for (int col = 0; col < _columns; ++col) {
+            wchar_t wc = lineChars[col].character;
+            if (wc != L' ' && wc != 0) {
+                lineStartCol = col;
+                break;
+            }
+        }
+        if (lineStartCol < 0)
+            break;
+        QString lineText = readLineText(_image, _columns, line, lineStartCol);
+        if (!isUrlContinuation(lineText))
+            break;
+        // If this line also starts a new URL, stop
+        if (lineText.startsWith(QLatin1String("http://")) ||
+            lineText.startsWith(QLatin1String("https://")) ||
+            lineText.startsWith(QLatin1String("www.")))
+            break;
+        result += lineText;
+    }
+
+    return UrlFilter::trimUrlBoundary(result);
+}
+
+// Scan backward from a line that has no hotspot, looking for a URL hotspot
+// on a previous line at the same column alignment. If found, reconstruct
+// the full multi-line URL including the current line's raw text.
+QString TerminalDisplay::reconstructUrlFromContinuation(int charLine, int charColumn) const
+{
+    if (!_screenWindow || !_image)
+        return QString();
+
+    // Read the text on the clicked line to figure out the start column
+    // Find the first non-space character on this line
+    const Character* lineChars = _image + charLine * _columns;
+    int startCol = -1;
+    for (int col = 0; col < _columns; ++col) {
+        wchar_t wc = lineChars[col].character;
+        if (wc != L' ' && wc != 0) {
+            startCol = col;
+            break;
+        }
+    }
+    if (startCol < 0)
+        return QString();
+
+    // Check that the clicked column is within the text on this line
+    QString thisLineText = readLineText(_image, _columns, charLine, startCol);
+    if (thisLineText.isEmpty() || !isUrlContinuation(thisLineText))
+        return QString();
+
+    // Scan backward to find a URL hotspot
+    for (int line = charLine - 1; line >= 0; --line) {
+        Filter::HotSpot* spot = _filterChain->hotSpotAt(line, startCol);
+        if (spot && spot->startLine() == line && spot->type() == Filter::HotSpot::Link) {
+            // Found the URL head — reconstruct from there
+            return reconstructMultiLineUrl(spot);
+        }
+        // Check if the raw text on this line looks like a continuation
+        QString prevText = readLineText(_image, _columns, line, startCol);
+        if (prevText.isEmpty() || !isUrlContinuation(prevText))
+            break;
+    }
+
+    return QString();
+}
+
 QString TerminalDisplay::hotSpotTextAt(int x, int y)
 {
+    flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot) {
+        if (spot->type() == Filter::HotSpot::Link) {
+            QString url = reconstructMultiLineUrl(spot);
+            if (!url.isEmpty())
+                return url;
+        }
         auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
         if (reSpot && !reSpot->capturedTexts().isEmpty())
             return reSpot->capturedTexts().first();
     }
+
+    // No hotspot at click position — try URL continuation reconstruction
+    QString url = reconstructUrlFromContinuation(charLine, charColumn);
+    if (!url.isEmpty())
+        return url;
+
     return QString();
 }
 
@@ -2526,7 +2986,11 @@ QString TerminalDisplay::resolveFilePathBoundsAt(int x, int y, int &outStartLine
 QString TerminalDisplay::resolveFilePathAt(int x, int y)
 {
     int sl, sc, el, ec;
-    return resolveFilePathBoundsAt(x, y, sl, sc, el, ec);
+    QString resolved = resolveFilePathBoundsAt(x, y, sl, sc, el, ec);
+    // Append trailing slash for directories so QML can distinguish them
+    if (!resolved.isEmpty() && !resolved.endsWith(QLatin1Char('/')) && QFileInfo(resolved).isDir())
+        resolved += QLatin1Char('/');
+    return resolved;
 }
 
 bool TerminalDisplay::resolveAndOpenFileAt(int x, int y)
@@ -2670,6 +3134,8 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
         return 0;
     }
 
+    flushPendingFilters(); // consumer (Cmd-hover): ensure hotspots are fresh
+
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
 
@@ -2708,16 +3174,132 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
         _hoverStartCol = spot->startColumn();
         _hoverEndLine = spot->endLine();
         _hoverEndCol = spot->endColumn();
+
+        // For Link hotspots, extend hover bounds to cover multi-line URL continuations
+        if (spot->type() == Filter::HotSpot::Link && _screenWindow && _image) {
+            auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
+            if (reSpot && !reSpot->capturedTexts().isEmpty()) {
+                QString text = reSpot->capturedTexts().first();
+                if (text.startsWith(QLatin1String("http://")) ||
+                    text.startsWith(QLatin1String("https://")) ||
+                    text.startsWith(QLatin1String("www."))) {
+                    int totalLines = _screenWindow->windowLines();
+                    for (int line = spot->endLine() + 1; line < totalLines; ++line) {
+                        const Character* lineChars = _image + line * _columns;
+                        int lineStartCol = -1;
+                        for (int col = 0; col < _columns; ++col) {
+                            wchar_t wc = lineChars[col].character;
+                            if (wc != L' ' && wc != 0) {
+                                lineStartCol = col;
+                                break;
+                            }
+                        }
+                        if (lineStartCol < 0)
+                            break;
+                        QString lineText = readLineText(_image, _columns, line, lineStartCol);
+                        if (!isUrlContinuation(lineText))
+                            break;
+                        if (lineText.startsWith(QLatin1String("http://")) ||
+                            lineText.startsWith(QLatin1String("https://")) ||
+                            lineText.startsWith(QLatin1String("www.")))
+                            break;
+                        _hoverEndLine = line;
+                        _hoverEndCol = lineStartCol + lineText.length() - 1;
+                    }
+                }
+            }
+        }
+
         // Use a bounding rect for repaint region (underline drawn per-line in paintFilters)
         _mouseOverHotspotArea = QRegion();
         QRect bounds;
         bounds.setCoords(0,
-                         spot->startLine()*_fontHeight + _topBaseMargin,
+                         _hoverStartLine*_fontHeight + _topBaseMargin,
                          _columns*_fontWidth + leftMargin,
-                         (spot->endLine()+1)*_fontHeight + _topBaseMargin);
+                         (_hoverEndLine+1)*_fontHeight + _topBaseMargin);
         _mouseOverHotspotArea |= bounds;
         update(_mouseOverHotspotArea | previousArea);
         return static_cast<int>(spot->type());
+    }
+
+    // No hotspot at hover position — check if we're on a URL continuation line
+    if (_screenWindow && _image) {
+        const Character* lineChars = _image + charLine * _columns;
+        int startCol = -1;
+        for (int col = 0; col < _columns; ++col) {
+            wchar_t wc = lineChars[col].character;
+            if (wc != L' ' && wc != 0) {
+                startCol = col;
+                break;
+            }
+        }
+        if (startCol >= 0) {
+            QString thisLineText = readLineText(_image, _columns, charLine, startCol);
+            if (!thisLineText.isEmpty() && isUrlContinuation(thisLineText)) {
+                // Scan backward to find the URL hotspot head
+                Filter::HotSpot* headSpot = nullptr;
+                for (int line = charLine - 1; line >= 0; --line) {
+                    Filter::HotSpot* s = _filterChain->hotSpotAt(line, startCol);
+                    if (s && s->startLine() == line && s->type() == Filter::HotSpot::Link) {
+                        headSpot = s;
+                        break;
+                    }
+                    QString prevText = readLineText(_image, _columns, line, startCol);
+                    if (prevText.isEmpty() || !isUrlContinuation(prevText))
+                        break;
+                }
+                if (headSpot) {
+                    auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(headSpot);
+                    if (reSpot && !reSpot->capturedTexts().isEmpty()) {
+                        QString text = reSpot->capturedTexts().first();
+                        if (text.startsWith(QLatin1String("http://")) ||
+                            text.startsWith(QLatin1String("https://")) ||
+                            text.startsWith(QLatin1String("www."))) {
+                            _hoverFromSmartResolve = false;
+                            _hoverStartLine = headSpot->startLine();
+                            _hoverStartCol = headSpot->startColumn();
+                            _hoverEndLine = headSpot->endLine();
+                            _hoverEndCol = headSpot->endColumn();
+
+                            // Extend forward through continuations
+                            int totalLines = _screenWindow->windowLines();
+                            for (int line = headSpot->endLine() + 1; line < totalLines; ++line) {
+                                const Character* lc = _image + line * _columns;
+                                int lsc = -1;
+                                for (int col = 0; col < _columns; ++col) {
+                                    wchar_t wc = lc[col].character;
+                                    if (wc != L' ' && wc != 0) {
+                                        lsc = col;
+                                        break;
+                                    }
+                                }
+                                if (lsc < 0)
+                                    break;
+                                QString lt = readLineText(_image, _columns, line, lsc);
+                                if (!isUrlContinuation(lt))
+                                    break;
+                                if (lt.startsWith(QLatin1String("http://")) ||
+                                    lt.startsWith(QLatin1String("https://")) ||
+                                    lt.startsWith(QLatin1String("www.")))
+                                    break;
+                                _hoverEndLine = line;
+                                _hoverEndCol = lsc + lt.length() - 1;
+                            }
+
+                            _mouseOverHotspotArea = QRegion();
+                            QRect bounds;
+                            bounds.setCoords(0,
+                                             _hoverStartLine*_fontHeight + _topBaseMargin,
+                                             _columns*_fontWidth + leftMargin,
+                                             (_hoverEndLine+1)*_fontHeight + _topBaseMargin);
+                            _mouseOverHotspotArea |= bounds;
+                            update(_mouseOverHotspotArea | previousArea);
+                            return static_cast<int>(Filter::HotSpot::Link);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     // In remote mode, try non-filesystem-verified path extraction as last resort
@@ -2818,6 +3400,7 @@ void TerminalDisplay::mouseMoveEvent(QMouseEvent* ev)
 
   // handle filters
   // change link hot-spot appearance on mouse-over
+  flushPendingFilters(); // consumer (hover): ensure hotspots are fresh
   Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine,charColumn);
   if ( spot && (spot->type() == Filter::HotSpot::Link || spot->type() == Filter::HotSpot::FilePath))
   {
@@ -2858,9 +3441,6 @@ void TerminalDisplay::mouseMoveEvent(QMouseEvent* ev)
         _mouseOverHotspotArea = QRegion();
   }
 
-  // for auto-hiding the cursor, we need mouseTracking
-  if (ev->buttons() == Qt::NoButton ) return;
-
   // if the terminal is interested in mouse movements
   // then emit a mouse movement signal, unless the shift
   // key is being held down, which overrides this.
@@ -2874,14 +3454,30 @@ void TerminalDisplay::mouseMoveEvent(QMouseEvent* ev)
     if (ev->buttons() & Qt::RightButton)
         button = 2;
 
+    const int reportColumn = charColumn + 1;
+    const int reportLine   = charLine + 1 + _scrollBar->value() - _scrollBar->maximum();
 
-        emit mouseSignal( button,
-                        charColumn + 1,
-                        charLine + 1 +_scrollBar->value() -_scrollBar->maximum(),
-             1 );
+    // Coalesce buttonless motion to cell granularity. The mouse moves at the
+    // device's sample rate (hundreds of events/sec, sub-cell), but a motion
+    // report only carries a cell; emitting one per pixel-level move floods the
+    // PTY with identical sequences and congests the input round-trip (visible
+    // as scroll/drag jank under mouse modes 1002/1003). Suppress the report
+    // when the cell is unchanged from the last reported one. Button-down moves
+    // (drags) are still coalesced the same way — selection extension below
+    // does not depend on this signal. (The cell is reset on press/release so a
+    // click always re-reports its starting cell.)
+    const QPoint reportCell(reportColumn, reportLine);
+    if (reportCell == _lastMouseMoveCell)
+        return;
+    _lastMouseMoveCell = reportCell;
+
+    emit mouseSignal( button, reportColumn, reportLine, 1 );
 
     return;
   }
+
+  // for auto-hiding the cursor, we need mouseTracking
+  if (ev->buttons() == Qt::NoButton ) return;
 
   if (dragInfo.state == diPending)
   {
@@ -3128,6 +3724,11 @@ void TerminalDisplay::mouseReleaseEvent(QMouseEvent* ev)
 {
     if ( !_screenWindow )
         return;
+
+    // Reset the motion-coalescing baseline so post-release buttonless motion
+    // (mode 1003) re-reports its first cell rather than being suppressed
+    // against the cell the drag ended on.
+    _lastMouseMoveCell = QPoint(-1, -1);
 
     int charLine;
     int charColumn;
@@ -4311,11 +4912,66 @@ bool AutoScrollHandler::eventFilter(QObject* watched,QEvent* event)
 
 // QMLTermWidget specific functions ///////////////////////////////////////////
 
+void TerminalDisplay::emitCurrentSizeIfActive()
+{
+    if (!_sessionSizeActive)
+        return;
+
+    _lastEmittedHeight = _contentHeight;
+    _lastEmittedWidth = _contentWidth;
+    emit changedContentSizeSignal(_contentHeight, _contentWidth);
+}
+
+void TerminalDisplay::scheduleVisibleRepaint()
+{
+    if (_visibleRepaintPending)
+        return;
+
+    _visibleRepaintPending = true;
+
+    // Restored background tabs can finish replay while hidden. Repaint from
+    // the current screen image once the item is actually visible, so the user
+    // does not need to type or scroll to populate the surface.
+    QTimer::singleShot(0, this, [this]() {
+        _visibleRepaintPending = false;
+
+        if (!_sessionSizeActive || !isVisible() || !_screenWindow)
+            return;
+
+        if (columns() < 2 || lines() < 2)
+            return;
+
+        updateImage();
+    });
+}
+
+void TerminalDisplay::setSessionSizeActive(bool active)
+{
+    if (_sessionSizeActive == active)
+        return;
+
+    _sessionSizeActive = active;
+    emit sessionSizeActiveChanged();
+
+    if (_sessionSizeActive && isVisible() && _screenWindow) {
+        emitCurrentSizeIfActive();
+        scheduleVisibleRepaint();
+    }
+}
+
 void TerminalDisplay::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)
 {
     if (newGeometry != oldGeometry) {
         resizeEvent(NULL);
-        update();
+        // Force FBO reallocation at the new size to prevent Qt from
+        // stretching the old texture to fit the new geometry during resize.
+        QSize newTexSize(qMax(1, (int)newGeometry.width()),
+                         qMax(1, (int)newGeometry.height()));
+        if (textureSize() != newTexSize)
+            setTextureSize(newTexSize);
+        if (_sessionSizeActive && isVisible() && _screenWindow)
+            scheduleVisibleRepaint();
+        update();   // Always mark FBO dirty on geometry change
     }
 
     QQuickPaintedItem::geometryChange(newGeometry,oldGeometry);
@@ -4329,8 +4985,6 @@ void TerminalDisplay::update(const QRegion &region)
 //            QQuickPaintedItem::update(rect.adjusted(-1, -1, +1, +1));
 //        }
     QQuickPaintedItem::update(region.boundingRect().adjusted(-1, -1, +1, +1));
-
-    emit imagePainted();
 }
 
 void TerminalDisplay::update()
@@ -4341,6 +4995,687 @@ void TerminalDisplay::update()
 QRect TerminalDisplay::contentsRect() const
 {
     return QRect(0, 0, this->width(), this->height());
+}
+
+/* ------------------------------------------------------------------------- */
+/*                                                                           */
+/*               GPU text-rendering (Phase 1 scaffold + Phase 2a text)       */
+/*                                                                           */
+/* ------------------------------------------------------------------------- */
+
+// Process-wide opt-in for the GPU scene-graph renderer, read ONCE (the first
+// time any TerminalDisplay is constructed) and cached for the life of the
+// process. It is a DETERMINISTIC marker-file check — true iff the file
+//   ~/.crt-plus-gputext
+// exists. Toggle with:
+//   touch ~/.crt-plus-gputext    (enable)
+//   rm    ~/.crt-plus-gputext    (disable / default)
+// then relaunch CRT Plus.
+//
+// Why a file, not QSettings: the .app's QSettings domain proved ambiguous — a
+// Finder-launched bundle failed to read the key that `defaults write
+// jp.bitsbytes.crt-plus …` set, and only worked once the key was written to
+// every candidate domain. A home-dir file is unambiguous for every launch
+// context (Finder, Dock, CLI) and trivially inspectable. An env var was already
+// rejected because it does NOT propagate to a Finder-launched .app.
+//
+// This is the MASTER gate only. It is read once and cached, but the per-pane
+// renderer is NOT static: when this returns true, updatePaintNode() decides GPU vs
+// legacy PER INSTANCE via _useGpuTextNow() (master AND !_lowResolutionFont), and a
+// pane may switch node families at runtime when its profile's low-res flag flips.
+// The base class's unchecked static_cast<QSGPainterNode*>(oldNode) is made safe by
+// the explicit node-family swap in updatePaintNode() (it never hands the base a GPU
+// node nor the GPU builder a QSGPainterNode), NOT by this being process-static.
+bool TerminalDisplay::gpuTextEnabled()
+{
+    static const bool enabled = QFileInfo::exists(
+        QDir::homePath() + QStringLiteral("/.crt-plus-gputext"));
+    return enabled;
+}
+
+QSGNode *TerminalDisplay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data)
+{
+    // PER-INSTANCE renderer decision for THIS frame: GPU iff the master flag is on
+    // AND this pane is not low-res (retro). _lowResolutionFont is bound from QML to
+    // the profile's FontManager.lowResolutionFont, so this value can FLIP at runtime
+    // on a live profile switch — the renderer follows the profile. (Render-thread
+    // read of a GUI-thread-written bool; the write side calls update() which forces
+    // this re-evaluation, and the sync window blocks the GUI thread so we never see
+    // a torn value.)
+    const bool wantGpu = _useGpuTextNow();
+
+    // ---- Node-family swap (legacy <-> GPU) ----
+    //
+    // _gpuModeActive is the family that built the node the SG currently holds (==
+    // oldNode's family when oldNode != nullptr). If the desired family differs, we
+    // must tear down the old family's node and build the new one WITHOUT ever
+    // handing the base our GPU node or our GPU builder a QSGPainterNode (the base's
+    // updatePaintNode() static_casts oldNode to QSGPainterNode* unchecked).
+    //
+    // NOTE on a null oldNode: the SG can drop the stored node (window change / SG
+    // invalidation) and call us with oldNode == nullptr even when no family change
+    // occurred. Both families rebuild-from-scratch on a null node anyway (the GPU
+    // branch recreates _gpuRootNode; the base creates a fresh QSGPainterNode), so a
+    // null oldNode is always safe regardless of _gpuModeActive. We only need the
+    // teardown below when oldNode is non-null AND the family is actually changing.
+    if (wantGpu != _gpuModeActive) {
+        if (wantGpu) {
+            // legacy -> GPU. oldNode (if any) is the base's QSGPainterNode. Delete
+            // it so the SG drops it, and build our GPU tree from a NULL root below.
+            // We NEVER pass this QSGPainterNode into buildGpuNodes().
+            //
+            // TODO(UAF): deleting the base's painter node leaves QQuickPaintedItem's
+            // private d->node DANGLING (we cannot null it — it is private). Verified
+            // SAFE for the current Qt (6.10.1): the base reads d->node only via the
+            // oldNode parameter we control (we never re-enter the base's
+            // updatePaintNode on the GPU path) and overwrites d->node before reading
+            // when it next builds; releaseResources() merely nulls it; our
+            // geometryChange() override calls update()/setTextureSize() but not the
+            // base's node teardown. So no live deref of the stale d->node exists
+            // today. The HAZARD if Qt changes: a base path that dereferences d->node
+            // WITHOUT first going through our oldNode (e.g. a future
+            // releaseResources()/invalidateSceneGraph() variant, or a base
+            // geometryChange that touches d->node) would deref freed memory. Re-audit
+            // qquickpainteditem.cpp on every Qt bump; the clean fix is a tiny
+            // QQuickPaintedItem subclass exposing a "forget node" hook, or routing
+            // the GPU tree through a child item instead of swapping families on one.
+            delete oldNode;
+            oldNode = nullptr;
+            _gpuBackgroundNode = nullptr;
+            _gpuLineNodes.clear();        // pointers only; subtree already freed
+            _gpuRootNode = nullptr;
+        } else {
+            // GPU -> legacy. oldNode (if any) is our GPU root. Delete it: being the
+            // root of an OwnedByParent subtree, this frees every container + pooled
+            // bg/text node with it. Drop our typed caches so they can't dangle, then
+            // delegate to the base with a NULL oldNode so it builds a FRESH
+            // QSGPainterNode (the base never sees our node). The pooled-node pointers
+            // in _gpuLineNodes were children of the freed root — clear() drops the
+            // now-dangling pointers WITHOUT deleting (the root delete already freed
+            // them). The font-keyed layout cache is not a node cache and stays valid.
+            delete oldNode;
+            oldNode = nullptr;
+            _gpuRootNode = nullptr;
+            _gpuBackgroundNode = nullptr;
+            _gpuLineNodes.clear();
+            _gpuModeActive = false;
+            // The base path emits imagePainted() from paint() (unchanged), so the
+            // PreprocessedTerminal activity/burn-in cadence resumes naturally.
+            return QQuickPaintedItem::updatePaintNode(nullptr, data);
+        }
+        _gpuModeActive = true;
+    }
+
+    // Legacy (default) path: hand control entirely back to QQuickPaintedItem so
+    // the QImage->texture software renderer is byte-for-byte unchanged. The
+    // imagePainted() cadence for this path is still driven from paint()
+    // (emit at the end of paint()), exactly as before. Reached when the master
+    // flag is OFF, or it is ON but THIS pane is low-res (retro) — and, after the
+    // swap block above, oldNode is guaranteed to be the base's QSGPainterNode
+    // family (or nullptr), never our GPU node.
+    if (!wantGpu) {
+        _gpuModeActive = false; // keep the tracker honest on the steady-state legacy path
+        return QQuickPaintedItem::updatePaintNode(oldNode, data);
+    }
+
+    // ---- GPU scene-graph path (opt-in, crisp profiles only) ----
+    //
+    // THREADING: this runs on the scene-graph render thread with the GUI thread
+    // blocked. We touch ONLY QSG* nodes and plain reads of our own members here
+    // — never QML, timers, or signals directly. imagePainted() is dispatched as
+    // a queued GUI-thread emission (below), never emitted inline.
+    //
+    // For an instance that ran this path last frame, oldNode is our own
+    // _gpuRootNode. We never call the base here, so the framework never
+    // static_casts our node to QSGPainterNode. (_gpuModeActive == true here.)
+
+    // The root node returned from updatePaintNode() is owned by the scene graph:
+    // it is handed back as oldNode each frame and deleted by the SG when the item
+    // is destroyed (which also deletes its children, default OwnedByParent=true).
+    // _gpuRootNode is a non-owning cache for clarity/diagnostics only. Whenever we
+    // (re)create the root we MUST drop the cached child handles too, so they can
+    // never dangle onto a freed subtree from a previous root.
+    QSGNode *root = oldNode;
+    if (!root) {
+        root = new QSGNode();
+        // A null oldNode means the SG had no prior node for this item (first frame,
+        // or the SG destroyed the old root — which, OwnedByParent, already deleted
+        // every container + pooled bg/text node). So the raw pointers cached in
+        // _gpuBackgroundNode / _gpuLineNodes are stale; drop them BEFORE building so
+        // buildGpuNodes() recreates the subtree from scratch under the new root.
+        // (.clear() only drops the now-dangling pointers — it must NOT delete them;
+        // the SG already freed that subtree.) The font-keyed layout cache is NOT a
+        // node cache and stays valid across a root rebuild, so it is intentionally
+        // left intact here (re-shaping would be wasted work).
+        _gpuBackgroundNode = nullptr;
+        _gpuLineNodes.clear();
+    }
+    _gpuRootNode = root;
+
+    // Build the frame's content (window background + per-cell/run backgrounds +
+    // per-line glyph runs) under root. All node mutation happens here on the
+    // render thread. The window-bg node and per-line containers are recovered via
+    // explicit typed handles (_gpuBackgroundNode / _gpuLineNodes), never via
+    // firstChild()/childAtIndex() positional identity — an unchecked downcast onto
+    // a foreign node type would be UB.
+    buildGpuNodes(root);
+
+    // Coalesced imagePainted(): AT MOST one queued GUI-thread emission per
+    // rendered frame, NOT a 1:1 signal-per-frame count. The _gpuImagePaintedQueued
+    // flag coalesces: if several render frames complete before the GUI thread
+    // drains the queued lambda, they collapse into a single emission. That is fine
+    // because PreprocessedTerminal's _activityTimer / burn-in / renderGate only
+    // need an EDGE ("terminal content changed since the last GUI tick"), not a
+    // per-frame count or pixel data. Never touch the timers/signal from this
+    // (render) thread directly.
+    if (!_gpuImagePaintedQueued) {
+        _gpuImagePaintedQueued = true;
+        QMetaObject::invokeMethod(this, [this]() {
+            _gpuImagePaintedQueued = false;
+            emit imagePainted();
+        }, Qt::QueuedConnection);
+    }
+
+    return root;
+}
+
+// Drop the whole shaped-layout cache. Called from buildGpuNodes() on the render
+// thread when the display font changed (key mismatch), so a font/zoom/spacing
+// swap re-shapes everything (which it must anyway). Render-thread-only — never
+// touched from fontChange() on the GUI thread, to keep ALL cache access on one
+// thread (no lock needed).
+void TerminalDisplay::clearGpuLayoutCache()
+{
+    _gpuLayoutCache.clear();
+    _gpuLayoutLru.clear();
+}
+
+// Return a shaped QTextLayout for (text, font, rendition, fg), shaping+inserting
+// on a miss and reusing it on a hit. A SCROLL moves identical run content to a
+// new position WITHOUT changing the shaped run, so the cache turns each such run
+// from a CoreText/HarfBuzz shaping pass into an O(1) lookup — re-positioning is
+// done by the caller (cheap origin math). Bounded LRU. Returns a borrowed
+// pointer owned by the cache; valid until the next eviction. Render-thread-only.
+QTextLayout* TerminalDisplay::getGpuLayout(const std::wstring& text, const QFont& font,
+                                           quint16 rendition, const QString& fontKey,
+                                           qreal& outAscent)
+{
+    // Font change invalidates every cached shaping. Detect it here (render
+    // thread) by comparing the font key string, not in fontChange() (GUI thread).
+    if (_gpuLayoutCacheFontKey != fontKey) {
+        clearGpuLayoutCache();
+        _gpuLayoutCacheFontKey = fontKey;
+    }
+
+    GpuLayoutKey key{ text, rendition };
+
+    auto it = _gpuLayoutCache.find(key);
+    if (it != _gpuLayoutCache.end()) {
+        // Hit: promote to MRU (front) and return the cached layout.
+        _gpuLayoutLru.splice(_gpuLayoutLru.begin(), _gpuLayoutLru, it->second.lruIt);
+        outAscent = it->second.ascent;
+        return it->second.layout.get();
+    }
+
+    // Miss: shape once and insert.
+    auto layout = std::make_unique<QTextLayout>(QString::fromStdWString(text), font);
+    QTextOption opt;
+    opt.setTextDirection(Qt::LeftToRight);   // LTR override (legacy LTR_OVERRIDE_CHAR)
+    opt.setWrapMode(QTextOption::NoWrap);     // single-line fragment, never wrap
+    layout->setTextOption(opt);
+
+    layout->beginLayout();
+    QTextLine tl = layout->createLine();
+    qreal ascent = 0, width = 0;
+    if (tl.isValid()) {
+        // Generous width so NoWrap never clips; the run is monospace and short.
+        tl.setLineWidth(qreal(qMax(1, (int)text.size()) * qMax(1, _fontWidth)) * 4 + 4);
+        tl.setPosition(QPointF(0, 0));
+        ascent = tl.ascent();
+        width  = tl.naturalTextWidth();
+    } else {
+        ascent = QFontMetricsF(font).ascent();
+    }
+    layout->endLayout();
+
+    // Evict LRU tail until within bound (account for the entry we are about to add).
+    while ((int)_gpuLayoutCache.size() >= GPU_LAYOUT_CACHE_MAX && !_gpuLayoutLru.empty()) {
+        const GpuLayoutKey& victim = _gpuLayoutLru.back();
+        _gpuLayoutCache.erase(victim);
+        _gpuLayoutLru.pop_back();
+    }
+
+    _gpuLayoutLru.push_front(key);
+    GpuLayoutEntry entry;
+    entry.layout = std::move(layout);
+    entry.ascent = ascent;
+    entry.width  = width;
+    entry.lruIt  = _gpuLayoutLru.begin();
+    auto res = _gpuLayoutCache.emplace(key, std::move(entry));
+    outAscent = ascent;
+    return res.first->second.layout.get();
+}
+
+// GPU content builder (Phase 2a render model + Phase 2b reuse/cache).
+// Render-thread only (called from updatePaintNode()). Rebuilds the window
+// background, per-run backgrounds and per-line glyph runs from the current
+// _image. Geometry is in LOGICAL pixels (same as the legacy path); the scene
+// graph rasterizes glyphs at the render context's device pixel ratio (see
+// QSGTextMaskMaterial::updateCache), giving parity with the legacy QImage path's
+// device-resolution backing store — so crisp profiles stay crisp at 5K without
+// us scaling geometry by DPR (doing so would double-apply and mis-size the text).
+//
+// Node tree (children OwnedByParent):
+//   root
+//   ├── _gpuBackgroundNode               (window bg fill, painted first/behind)
+//   └── _gpuLineNodes[line].container    (one container per visible line)
+//        ├── QSGRectangleNode … …        (reused per-run solid bg, != window bg)
+//        └── QSGTextNode … …             (reused per-run glyph run, setColor(fg))
+//
+// GHOSTING + LEAK FIX (see GpuLine in the header): the old builder cleared each
+// container with removeAllChildNodes() (which DETACHES but does NOT delete —
+// verified in qtdeclarative v6.10.1 qsgnode.cpp) and created fresh nodes every
+// frame. That leaked every per-run node per frame and left correctness to the
+// renderer's detach-drops-from-batch behavior. We now own POOLS of bg/text nodes
+// per line and reuse them in place: each frame updates exactly the slots used,
+// then detaches+caches the unused tail (so they are reused next frame, never
+// leaked, never left in the live tree). The live container therefore holds
+// EXACTLY this frame's nodes — a hard, explicit "no residue" invariant.
+void TerminalDisplay::buildGpuNodes(QSGNode *root)
+{
+    QQuickWindow *win = window();
+    if (!win)
+        return; // createRectangleNode/createTextNode return null before SG init
+
+    const QSizeF itemSize = size();
+
+    // --- Window background (legacy: paint() drawBackground(window bg, useOpacity)) ---
+    // Full-item fill with the profile/scheme background color, OPAQUE for opaque
+    // profiles. This fill is the per-frame eraser: it is appended first (painted
+    // behind) and covers the whole item rect every frame, so any cell that had a
+    // glyph last frame and is blank this frame is overpainted — no stale text can
+    // survive within the item. Legacy applies _opacity with CompositionMode_Source
+    // when there is no background image; we fold _opacity into the rect alpha so
+    // transparent-terminal profiles match. (Background IMAGE modes are a Phase-3
+    // overlay; a crisp profile with a bg image falls back to the legacy renderer.)
+    if (!_gpuBackgroundNode) {
+        if (QSGRectangleNode *bg = win->createRectangleNode()) {
+            root->appendChildNode(bg);
+            _gpuBackgroundNode = bg;
+        }
+    }
+    if (_gpuBackgroundNode) {
+        QColor winBg = palette().window().color();
+        if (_backgroundImage.isNull())
+            winBg.setAlphaF(_opacity);
+        _gpuBackgroundNode->setColor(winBg);
+        _gpuBackgroundNode->setRect(QRectF(QPointF(0, 0), itemSize));
+    }
+
+    if (!_image)
+        return;
+
+    const QColor windowBgColor = palette().window().color();
+    // Font key for the layout cache: identifies the shaping font generation.
+    // m_font is invariant for the whole frame; toString() captures family + size
+    // + style so a profile/zoom/spacing swap (new m_font) misses → cache resets.
+    // Append the grid metrics that ALSO affect shaping but are NOT in toString():
+    // the GPU letter-spacing (forces the monospace advance) and _fontWidth it is
+    // derived from. Belt-and-suspenders — these only change when m_font does, but
+    // keying on them guarantees a cached layout is never reused at a different grid.
+    const QString fontKey = font().toString()
+                          + QStringLiteral("|fw=%1|ls=%2")
+                                .arg(_fontWidth)
+                                .arg(_gpuLetterSpacing, 0, 'f', 3);
+
+    const int usedLines = qMax(0, _usedLines);
+
+    // --- Cmd-hover hotspot underline (parity with the legacy paintFilters) ---
+    // The legacy QPainter path underlines the hovered URL/path in paintFilters(),
+    // which the GPU path never calls, so crisp (GPU) profiles showed no hover
+    // underline (in a shell OR a mouse-reporting TUI alike). Mirror the exact
+    // legacy predicate here and draw a thin quad per hovered line in the per-line
+    // loop below. underlinePos() is the baseline-relative offset (computed once).
+    const bool drawHoverUnderline = _modifierHighlight && !_mouseOverHotspotArea.isEmpty();
+    const int hoverUnderlineOffset = drawHoverUnderline ? QFontMetrics(font()).underlinePos() : 0;
+
+    // --- Drop containers beyond the used-line count (e.g. grid shrank) ---
+    // removeChildNode() + delete frees the container and, being OwnedByParent, its
+    // pooled quads + text nodes with it. (These were live in the tree, so delete
+    // is correct here — distinct from the per-frame tail-detach below, which
+    // KEEPS unused pool nodes for reuse.)
+    for (int line = usedLines; line < (int)_gpuLineNodes.size(); ++line) {
+        if (QSGNode *c = _gpuLineNodes[line].container) {
+            root->removeChildNode(c);
+            delete c; // deletes pooled children (OwnedByParent); pools go with it
+        }
+    }
+    if ((int)_gpuLineNodes.size() != usedLines)
+        _gpuLineNodes.resize(usedLines);
+
+    for (int line = 0; line < usedLines; ++line) {
+        GpuLine& gl = _gpuLineNodes[line];
+
+        // Per-line container, created once and kept appended in grid order so the
+        // tree stays ordered behind→front (bg fill, then line 0..n).
+        if (!gl.container) {
+            gl.container = new QSGNode();
+            gl.container->setFlag(QSGNode::OwnedByParent, true);
+            root->appendChildNode(gl.container);
+        }
+        QSGNode* container = gl.container;
+
+        // DETACH-ALL then APPEND-USED (the no-residue, no-double-append model):
+        // removeAllChildNodes() unlinks every previously-attached pooled node
+        // (markDirty(DirtyNodeRemoved) so the renderer drops them; it does NOT
+        // delete them — we keep ownership via gl.bgPool/gl.textPool). After this
+        // the container is empty, so every appendChildNode() below is on an
+        // UNPARENTED node (appendChildNode asserts no existing parent — appending
+        // a still-attached node would corrupt the sibling list). We then append
+        // exactly this frame's used nodes in emit order. Net: the container holds
+        // ONLY this frame's content (no ghost), nodes/geometry are reused (no
+        // per-frame alloc), and nothing leaks. Relinking sibling pointers is
+        // trivial next to glyph shaping (which the layout cache elides).
+        container->removeAllChildNodes();
+
+        // Cursors index the next reusable slot in each pool; we append every
+        // used node (container is empty after the detach above).
+        int bgCursor = 0;
+        int textCursor = 0;
+
+        // Rect covering exactly this one grid line, in widget coordinates, so the
+        // shared cell-walk clamps to [this line] only. Mirrors the inverse of
+        // drawContents()'s luy/rly clamp (rect.top()/bottom() → line index).
+        const int yTop = _topMargin + _fontHeight * line;
+        const QRect lineRect(_leftMargin, yTop,
+                             qMax(1, (int)itemSize.width()), _fontHeight);
+
+        walkVisibleRuns(lineRect, [&](const TextRun& run)
+        {
+            // walkVisibleRuns may advance its own y for double-height lines; guard
+            // so a run only contributes to its own line's container.
+            if (run.line != line)
+                return;
+
+            const QRect area = runTextArea(run);
+            const Character* style = run.style;
+
+            // --- Per-run background (legacy: drawTextFragment draws bg only when
+            //     it differs from the window bg, fully opaque) ---
+            const QColor runBg = style->backgroundColor.color(_colorTable);
+            if (runBg != windowBgColor) {
+                // Reuse a pooled bg quad if available, else create one.
+                QSGRectangleNode* bgq = nullptr;
+                if (bgCursor < (int)gl.bgPool.size()) {
+                    bgq = gl.bgPool[bgCursor];
+                } else if ((bgq = win->createRectangleNode())) {
+                    gl.bgPool.push_back(bgq);
+                }
+                if (bgq) {
+                    bgq->setColor(runBg);
+                    bgq->setRect(QRectF(area));
+                    // Container was emptied at the top of the line, so this pooled
+                    // node is unparented → safe to append. Runs are emitted
+                    // left→right and do not overlap in x, so a later run's bg quad
+                    // never paints over an earlier run's text even though bg/text
+                    // interleave in append order.
+                    container->appendChildNode(bgq);
+                    bgCursor++;
+                }
+            }
+
+            // --- Cursor (port of drawCursor() / the RE_CURSOR branch of
+            //     drawTextFragment()) ---
+            // The RE_CURSOR cell always breaks into its own 1-cell run (its
+            // rendition byte differs), so `area` here is exactly the cursor cell
+            // and `style` is the cursor cell. We draw the cursor as scene-graph
+            // geometry from the SHARED bg pool (it is a QSGRectangleNode, same type
+            // as run backgrounds) and append it NOW, BEFORE the run's text node, so
+            // a filled block paints BEHIND its (inverted) glyph — and so it is drawn
+            // even when the cursor sits on a blank cell (the text path early-returns
+            // on run.text.empty() below). Legacy gates on !_cursorBlinking (cursor is
+            // visible in the blink-OFF phase); match that. (The legacy outline
+            // drawRect is omitted: QMLTermWidget always fills the whole cursorRect
+            // over it — `if(true)` at drawCursor() — so the filled block is the only
+            // visible result.)
+            bool invertCursorGlyph = false;
+            if ((style->rendition & RE_CURSOR) && !_cursorBlinking) {
+                // Same vertical metric as drawCursor(): full height when
+                // m_full_cursor_height, else trimmed by (_lineSpacing - 1).
+                QRect cursorRect = area;
+                cursorRect.setHeight(_fontHeight -
+                                     ((m_full_cursor_height) ? 0 : _lineSpacing - 1));
+
+                // Legacy cursor pen/fill color: explicit _cursorColor, else the
+                // cell foreground (same precedence as drawCursor()).
+                const QColor cursorColor =
+                    _cursorColor.isValid() ? _cursorColor
+                                           : style->foregroundColor.color(_colorTable);
+
+                // Shape geometry mirrors drawCursor(): block fills cursorRect;
+                // underline is a 1px bar at the bottom edge; i-beam a 1px bar at the
+                // left edge (drawLine with the default 1px pen → 1px rects here).
+                QRectF cursorGeom;
+                bool drawCursorQuad = true;
+                bool drawCustomCursorGlyph = false;
+                if (_cursorShape == Emulation::KeyboardCursorShape::BlockCursor) {
+                    cursorGeom = QRectF(cursorRect);
+                    // Match drawCursor(): a custom _cursorCharacter is drawn centered
+                    // in the block (below); otherwise, with no explicit cursor color,
+                    // invert the cell text so the character stays readable on the
+                    // filled block (glyph drawn in the cell bg color).
+                    if (!_cursorCharacter.isEmpty())
+                        drawCustomCursorGlyph = true;
+                    else if (!_cursorColor.isValid())
+                        invertCursorGlyph = true;
+                } else if (_cursorShape == Emulation::KeyboardCursorShape::UnderlineCursor) {
+                    cursorGeom = QRectF(cursorRect.left(), cursorRect.bottom(),
+                                        cursorRect.width(), 1);
+                } else if (_cursorShape == Emulation::KeyboardCursorShape::IBeamCursor) {
+                    cursorGeom = QRectF(cursorRect.left(), cursorRect.top(),
+                                        1, cursorRect.height());
+                } else {
+                    drawCursorQuad = false;
+                }
+
+                if (drawCursorQuad) {
+                    QSGRectangleNode* cq = nullptr;
+                    if (bgCursor < (int)gl.bgPool.size()) {
+                        cq = gl.bgPool[bgCursor];
+                    } else if ((cq = win->createRectangleNode())) {
+                        gl.bgPool.push_back(cq);
+                    }
+                    if (cq) {
+                        cq->setColor(cursorColor);
+                        cq->setRect(cursorGeom);
+                        container->appendChildNode(cq);
+                        bgCursor++;
+                    }
+                }
+
+                // Custom cursor glyph (port of drawCursor()'s _cursorCharacter
+                // branch): the first character at 65% of the terminal font pixel
+                // size plus 5px (floor 6px), centered on its tight bounding rect,
+                // in the cell background color, over the filled block. The cell's
+                // own text is not drawn, so the block shows only this glyph.
+                if (drawCustomCursorGlyph) {
+                    QFont charFont = font();
+                    const int charSize = qMax(6, charFont.pixelSize() * 65 / 100) + 5;
+                    charFont.setPixelSize(charSize);
+                    const QString ch = _cursorCharacter.left(1);
+                    const QFontMetrics fm(charFont);
+                    const QRect tight = fm.tightBoundingRect(ch);
+                    const int glyphX = cursorRect.center().x() - tight.width() / 2 - tight.x();
+                    const int glyphBaseline = cursorRect.center().y() - tight.height() / 2 - tight.y();
+
+                    // One-character layout, not the shared run cache: that cache is
+                    // keyed on the terminal font, and this glyph uses its own size.
+                    QTextLayout glyphLayout(ch, charFont);
+                    QTextOption glyphOpt;
+                    glyphOpt.setWrapMode(QTextOption::NoWrap);
+                    glyphLayout.setTextOption(glyphOpt);
+                    glyphLayout.beginLayout();
+                    QTextLine glyphLine = glyphLayout.createLine();
+                    qreal glyphAscent = fm.ascent();
+                    if (glyphLine.isValid()) {
+                        glyphLine.setLineWidth(qreal(charSize) * 4 + 4);
+                        glyphLine.setPosition(QPointF(0, 0));
+                        glyphAscent = glyphLine.ascent();
+                    }
+                    glyphLayout.endLayout();
+
+                    QSGTextNode* glyphNode = nullptr;
+                    if (textCursor < (int)gl.textPool.size()) {
+                        glyphNode = gl.textPool[textCursor];
+                    } else if ((glyphNode = win->createTextNode())) {
+                        gl.textPool.push_back(glyphNode);
+                    }
+                    if (glyphNode) {
+                        glyphNode->setRenderType(QSGTextNode::QtRendering);
+                        glyphNode->clear();
+                        glyphNode->setColor(style->backgroundColor.color(_colorTable));
+                        // origin.y + line ascent == baseline (see the run text below).
+                        glyphNode->addTextLayout(QPointF(glyphX, glyphBaseline - glyphAscent),
+                                                 &glyphLayout);
+                        container->appendChildNode(glyphNode);
+                        textCursor++;
+                    }
+                    return;
+                }
+            }
+
+            // --- Text ---
+            // Skip blinking-hidden and concealed runs exactly as drawCharacters()
+            // does; box/line-draw still rendered as font glyphs (2b geometry hook).
+            if (_blinking && (style->rendition & RE_BLINK))
+                return;
+            if (style->rendition & RE_CONCEAL)
+                return;
+            if (run.text.empty())
+                return;
+
+            // Run font: display font + run rendition, exactly as drawCharacters()
+            // (intense→bold gated by _boldIntense, italic by _italicEnabled;
+            // underline/strikeout/overline honor rendition or a font-level flag).
+            QFont runFont = font();
+            const bool useBold      = ((style->rendition & RE_BOLD) && _boldIntense) || runFont.bold();
+            const bool useUnderline = (style->rendition & RE_UNDERLINE) || runFont.underline();
+            const bool useItalic    = ((style->rendition & RE_ITALIC) && _italicEnabled) || runFont.italic();
+            const bool useStrikeOut = (style->rendition & RE_STRIKEOUT) || runFont.strikeOut();
+            const bool useOverline  = (style->rendition & RE_OVERLINE) || runFont.overline();
+            runFont.setBold(useBold);
+            runFont.setItalic(useItalic);
+            runFont.setUnderline(useUnderline);
+            runFont.setStrikeOut(useStrikeOut);
+            runFont.setOverline(useOverline);
+            // Force the monospace grid: each glyph advances exactly _fontWidth.
+            // QTextLayout otherwise uses the font's natural fractional advance, so a
+            // long run would drift left ~0.6px/cell (~5 cells across an 80-col line),
+            // detaching the text from the cell grid and the (grid-positioned) cursor.
+            // AbsoluteSpacing is ADDITIVE (natural + spacing), and _gpuLetterSpacing
+            // == _fontWidth - naturalAdvance, so the sum is _fontWidth per cell.
+            // Kerning is already off (setVTFont), so spacing is uniform. Spacing must
+            // be set BEFORE shaping (getGpuLayout builds the QTextLayout from this
+            // font) and is part of the cache key via _fontWidth in fontKey below.
+            if (_gpuLetterSpacing > 0.0)
+                runFont.setLetterSpacing(QFont::AbsoluteSpacing, _gpuLetterSpacing);
+
+            // Under a filled block cursor (no explicit cursor color, no custom
+            // cursor glyph) the cell text is inverted so it reads over the block:
+            // drawCharacters() uses style->backgroundColor when invertCharacterColor
+            // is set — mirror that here by drawing the glyph in the cell bg color.
+            const QColor fg = invertCursorGlyph
+                ? style->backgroundColor.color(_colorTable)
+                : style->foregroundColor.color(_colorTable);
+
+            // Shaped layout from the LRU cache (scroll reuses identical runs).
+            // Key on the FULL rendition byte so bold/italic/underline/etc. variants
+            // never collide. The run font's style flags are derived from rendition,
+            // so (text, rendition) fully determines the shaped result for this font
+            // generation — keying on rendition is equivalent to keying on runFont.
+            // fg is NOT in the key: color is applied on the node (setColor), not the
+            // layout, so one shaped layout serves all colors of the same glyphs.
+            qreal lineAscent = 0;
+            QTextLayout* layout = getGpuLayout(run.text, runFont, style->rendition,
+                                               fontKey, lineAscent);
+
+            // Reuse a pooled text node if available, else create one.
+            QSGTextNode* textNode = nullptr;
+            if (textCursor < (int)gl.textPool.size()) {
+                textNode = gl.textPool[textCursor];
+            } else if ((textNode = win->createTextNode())) {
+                gl.textPool.push_back(textNode);
+            }
+            if (!textNode)
+                return;
+
+            // QtRendering = distance-field GPU glyphs (the project's whole point).
+            textNode->setRenderType(QSGTextNode::QtRendering);
+            // A reused text node must be emptied before re-adding glyphs, else the
+            // PREVIOUS frame's run stays in its geometry (THIS is exactly the
+            // ghosting failure mode for in-place node reuse). clear() drops all
+            // prior glyph runs so addTextLayout() below sets the node's content to
+            // ONLY this frame's run.
+            textNode->clear();
+            textNode->setColor(fg);
+
+            // Position: legacy draws with Qt::AlignBottom so the glyph baseline is
+            // at area.top() + ascent. QSGTextNode offsets each run by the layout
+            // line ascent internally, so origin.y + lineAscent == baseline. Match
+            // the legacy ascent placement (area.y() + _fontAscent + _lineSpacing).
+            const qreal baselineY = area.y() + _fontAscent + _lineSpacing;
+            const QPointF origin(area.x(), baselineY - lineAscent);
+
+            textNode->addTextLayout(origin, layout);
+            container->appendChildNode(textNode);
+            textCursor++;
+        });
+
+        // --- Cmd-hover hotspot underline for this line ---
+        // Appended LAST so it paints over the glyph run (as legacy paintFilters
+        // runs after drawContents). Reuses the per-line bg pool exactly like the
+        // cursor quad above — no new node cache, torn down with the container on a
+        // node-family swap. Geometry mirrors the legacy per-line rect (1px inset
+        // each side); Y uses THIS path's text baseline so the bar tracks the
+        // GPU-rendered glyphs. Color is the hovered cell's foreground, matching
+        // the underlined text (legacy uses the char-under-cursor pen color).
+        if (drawHoverUnderline && line >= _hoverStartLine && line <= _hoverEndLine) {
+            const int hlStart = (line == _hoverStartLine) ? _hoverStartCol : 0;
+            const int hlEnd   = (line == _hoverEndLine)   ? _hoverEndCol   : _columns;
+            const qreal uw = (hlEnd - hlStart) * _fontWidth - 2; // -1px each side
+            if (hlEnd > hlStart && uw >= 1.0) {
+                const qreal ux = _leftMargin + hlStart * _fontWidth + 1;
+                const qreal baseY = _topMargin + _fontHeight * line + _fontAscent + _lineSpacing;
+                const qreal uy = baseY + hoverUnderlineOffset;
+                const int cc = qBound(0, hlStart, _columns - 1);
+                const QColor uc = _image[loc(cc, line)].foregroundColor.color(_colorTable);
+                QSGRectangleNode* un = nullptr;
+                if (bgCursor < (int)gl.bgPool.size()) {
+                    un = gl.bgPool[bgCursor];
+                } else if ((un = win->createRectangleNode())) {
+                    gl.bgPool.push_back(un);
+                }
+                if (un) {
+                    un->setColor(uc);
+                    un->setRect(QRectF(ux, uy, uw, 1.0));
+                    container->appendChildNode(un);
+                    bgCursor++;
+                }
+            }
+        }
+
+        // --- Parked (unused) pool tail for this line (NO leak, NO residue) ---
+        // Pool entries [cursor, size) were NOT used this frame. They are ALREADY
+        // out of the tree (removeAllChildNodes() at the top detached them) and we
+        // keep ownership via gl.bgPool/gl.textPool for reuse next frame. We only
+        // clear() parked TEXT nodes so they hold no stale glyph geometry — both to
+        // free that memory between frames and so any future reuse starts clean
+        // regardless of ordering. (Parked rect nodes hold negligible geometry.)
+        for (int i = textCursor; i < (int)gl.textPool.size(); ++i)
+            gl.textPool[i]->clear();
+        gl.usedBg = bgCursor;
+        gl.usedText = textCursor;
+    }
 }
 
 QSize TerminalDisplay::size() const
@@ -4410,8 +5745,105 @@ void TerminalDisplay::setColorScheme(const QString &name)
 
         setFillColor(cs->backgroundColor());
         _colorScheme = name;
+
+        // Re-apply the default-foreground override (if enabled) so a scheme
+        // reload doesn't clobber the profile "Font color" for preserveAnsiColors
+        // profiles.  No-op when the override is disabled.
+        if (_defaultForegroundEnabled && _defaultForegroundColor.isValid())
+            setForegroundColor(_defaultForegroundColor);
+
         emit colorSchemeChanged();
     }
+}
+
+bool TerminalDisplay::defaultForegroundColorEnabled() const
+{
+    return _defaultForegroundEnabled;
+}
+
+void TerminalDisplay::setDefaultForegroundColorEnabled(bool enabled)
+{
+    if (_defaultForegroundEnabled == enabled)
+        return;
+    _defaultForegroundEnabled = enabled;
+    applyDefaultForegroundOverride();
+    emit defaultForegroundColorChanged();
+}
+
+QColor TerminalDisplay::defaultForegroundColor() const
+{
+    return _defaultForegroundColor;
+}
+
+void TerminalDisplay::setDefaultForegroundColor(const QColor &color)
+{
+    if (_defaultForegroundColor == color)
+        return;
+    _defaultForegroundColor = color;
+    applyDefaultForegroundOverride();
+    emit defaultForegroundColorChanged();
+}
+
+// Apply or clear the default-foreground (uncolored text) override against
+// color-table index DEFAULT_FORE_COLOR.  Explicit ANSI/256/truecolor cells
+// are unaffected — only the default foreground entry is touched.
+void TerminalDisplay::applyDefaultForegroundOverride()
+{
+    if (_defaultForegroundEnabled && _defaultForegroundColor.isValid()) {
+        setForegroundColor(_defaultForegroundColor);
+        return;
+    }
+
+    // Disabled (or invalid): restore the active color scheme's foreground.
+    // Re-resolve the scheme so its fg is authoritative; if no scheme is set
+    // yet, leave the table as-is (next setColorScheme() establishes it).
+    if (_colorScheme.isEmpty())
+        return;
+
+    const ColorScheme *cs = nullptr;
+    if (availableColorSchemes().contains(_colorScheme))
+        cs = ColorSchemeManager::instance()->findColorScheme(_colorScheme);
+    if (!cs)
+        cs = ColorSchemeManager::instance()->defaultColorScheme();
+    if (cs) {
+        ColorEntry table[TABLE_COLORS];
+        cs->getColorTable(table);
+        setForegroundColor(table[DEFAULT_FORE_COLOR].color);
+    }
+}
+
+bool TerminalDisplay::keyboardCursorColorEnabled() const
+{
+    return _keyboardCursorColorEnabled;
+}
+
+void TerminalDisplay::setKeyboardCursorColorEnabled(bool enabled)
+{
+    if (_keyboardCursorColorEnabled == enabled)
+        return;
+    _keyboardCursorColorEnabled = enabled;
+    applyKeyboardCursorColor();
+    emit keyboardCursorColorChanged();
+}
+
+void TerminalDisplay::setKeyboardCursorColorQml(const QColor &color)
+{
+    if (_keyboardCursorColorValue == color)
+        return;
+    _keyboardCursorColorValue = color;
+    applyKeyboardCursorColor();
+    emit keyboardCursorColorChanged();
+}
+
+// Force the cursor color when enabled, otherwise restore the default
+// "use character foreground" behavior (invalid _cursorColor).
+void TerminalDisplay::applyKeyboardCursorColor()
+{
+    if (_keyboardCursorColorEnabled && _keyboardCursorColorValue.isValid())
+        setKeyboardCursorColor(false, _keyboardCursorColorValue);
+    else
+        setKeyboardCursorColor(true, QColor());
+    update();
 }
 
 QString TerminalDisplay::colorScheme() const
@@ -4513,12 +5945,13 @@ void TerminalDisplay::itemChange(ItemChange change, const ItemChangeData & value
     switch (change) {
     case QQuickItem::ItemVisibleHasChanged:
         if (value.boolValue && _screenWindow) {
-            // Always notify on show — updateTerminalSize() skips hidden views,
-            // so the PTY may be out of sync. The 50ms coalesce timer and Pty's
-            // early-return guard prevent spurious SIGWINCH when sizes match.
-            _lastEmittedHeight = _contentHeight;
-            _lastEmittedWidth = _contentWidth;
-            emit changedContentSizeSignal(_contentHeight, _contentWidth);
+            // Only the current tab is allowed to drive PTY size from QML item
+            // visibility/geometry. Background StackLayout items can receive
+            // transient widths during restore and tab switches.
+            if (_sessionSizeActive) {
+                emitCurrentSizeIfActive();
+                scheduleVisibleRepaint();
+            }
         }
         break;
     default:

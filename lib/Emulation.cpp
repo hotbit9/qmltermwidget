@@ -21,6 +21,7 @@
 
 // Own
 #include "Emulation.h"
+#include "konsole_wcwidth.h"
 
 // System
 #include <cstdio>
@@ -36,6 +37,7 @@
 #include <QRegularExpression>
 #include <QTextStream>
 #include <QThread>
+#include <QVarLengthArray>
 
 #include <QTime>
 
@@ -60,6 +62,7 @@ Emulation::Emulation() :
   // create screens with a default size
   _screen[0] = new Screen(40,80);
   _screen[1] = new Screen(40,80);
+  _screen[1]->setAlternateScreen(true);
   _currentScreen = _screen[0];
 
   QObject::connect(&_bulkTimer1, &QTimer::timeout, this, &Konsole::Emulation::showBulk);
@@ -102,6 +105,78 @@ void Emulation::bracketedPasteModeChanged(bool bracketedPasteMode)
 bool Emulation::programAlternateScreen() const
 {
     return _alternateScreen;
+}
+
+void Emulation::setSuppressPrimaryHistoryGrowth(bool suppress)
+{
+    // _screen[0] is always the primary screen (see Emulation.h class layout).
+    // Skip if the screen array isn't set up yet, defensive only — the array
+    // is constructed in the Emulation ctor before any public caller can
+    // reach this method.
+    if (_screen[0])
+        _screen[0]->setSuppressHistoryGrowth(suppress);
+}
+
+int Emulation::primaryHistoryLineCount() const
+{
+    // Cheap, side-effect-free read of the primary screen's HistoryScroll
+    // line count. Used by Session to gate setSuppressPrimaryHistoryGrowth
+    // at MSG_ATTACH_OK time: only suppress when restored .enc cells (or
+    // prior live history) are already populated, so MSG_REPLAY_DATA bytes
+    // (gap content) don't pile up on top of clean cells.
+    return _screen[0] ? _screen[0]->getHistLines() : 0;
+}
+
+Screen* Emulation::primaryScreen() const
+{
+    // _screen[0] is always the primary screen (see Emulation.h class layout).
+    return _screen[0];
+}
+
+void Emulation::notifyHistoryChangesIfAny()
+{
+    // Only the primary screen's HistoryScroll is forwarded to remote
+    // clients — the alternate screen has no scrollback, so changes there
+    // are irrelevant to the Mac-authoritative push pipeline.
+    if (!_screen[0])
+        return;
+
+    const int curAppend  = _screen[0]->historyAppendCounter();
+    const int curRebuilt = _screen[0]->historyRebuiltCounter();
+    const int curDropped = _screen[0]->historyDroppedCounter();
+
+    const bool rebuilt = (curRebuilt != _lastHistRebuiltCounter);
+    const int  appendDelta = curAppend - _lastHistAppendCounter;
+    const bool dropped = (curDropped != _lastHistDroppedCounter);
+
+    // Snapshot the new mark BEFORE emitting so re-entrant signal handlers
+    // observing further mutations from inside their own slots don't see
+    // stale "last seen" values.
+    _lastHistAppendCounter  = curAppend;
+    _lastHistRebuiltCounter = curRebuilt;
+    _lastHistDroppedCounter = curDropped;
+
+    // Non-append rebuild wins: resize / clearHistory / setScroll all
+    // invalidate every previously-pushed row index, so even if appends
+    // also fired we must SNAPSHOT (the snapshot covers the appended rows
+    // anyway).
+    if (rebuilt) {
+        emit historyRebuilt();
+        return;
+    }
+
+    // Ring-buffer rotation: the oldest line aged out to make room for a
+    // newer append. The client's mirror is keyed by row position relative to the
+    // last snapshot; rotating breaks that invariant the same way a
+    // non-append rebuild would. Promote to a SNAPSHOT.
+    if (dropped) {
+        emit historyRebuilt();
+        return;
+    }
+
+    if (appendDelta > 0) {
+        emit historyAppended(appendDelta, _screen[0]->getHistLines());
+    }
 }
 
 void Emulation::alternateScreenChanged(bool alternateScreen)
@@ -159,10 +234,21 @@ void Emulation::setScreen(int n)
 void Emulation::clearHistory()
 {
     _screen[0]->setScroll( _screen[0]->getScroll() , false );
+    // setScroll() bumped the rebuilt counter — emit historyRebuilt() now
+    // so the Mac-authoritative push pipeline issues a SNAPSHOT (epoch++)
+    // before any subsequent receiveData() can grow history under a new
+    // (and incompatible) baseline.
+    notifyHistoryChangesIfAny();
 }
 void Emulation::setHistory(const HistoryType& t)
 {
   _screen[0]->setScroll(t);
+
+  // setScroll() bumped the rebuilt counter (HistoryScroll backend was
+  // swapped, possibly with a different capacity). Surface it so the
+  // Mac-authoritative push pipeline forces a SNAPSHOT under the new
+  // ring rather than emitting deltas under stale assumptions.
+  notifyHistoryChangesIfAny();
 
   showBulk();
 }
@@ -260,6 +346,14 @@ void Emulation::receiveData(const char* text, int length)
                 emit zmodemDetected();
         }
     }
+
+    // PTY-read flush boundary: every addHistLine()/setScroll()/resizeImage
+    // mutation that happened while parsing this byte chunk is now done.
+    // Coalesce them into a single historyAppended() (or historyRebuilt()
+    // if a non-append mutation also fired) for the Mac-authoritative push
+    // pipeline. cat-style line-bursts collapse into one DELTA_APPEND
+    // covering all the rows committed during this flush.
+    notifyHistoryChangesIfAny();
 }
 
 //OLDER VERSION
@@ -329,6 +423,195 @@ int Emulation::lineCount() const
     return _currentScreen->getLines() + _currentScreen->getHistLines();
 }
 
+void Emulation::currentScreenSnapshot(QVector<QString> &rows, int &cursorRow, int &cursorCol) const
+{
+    rows.clear();
+    cursorRow = -1;
+    cursorCol = -1;
+    if (!_currentScreen)
+        return;
+
+    const int lines = _currentScreen->getLines();
+    const int cols  = _currentScreen->getColumns();
+    if (lines <= 0 || cols <= 0)
+        return;
+
+    // getImage() indexes lines GLOBALLY (history THEN the live screen); the
+    // visible screen occupies [histLines, histLines + lines). Copy just that band.
+    const int hist = _currentScreen->getHistLines();
+    QVarLengthArray<Character> buf(lines * cols);
+    _currentScreen->getImage(buf.data(), lines * cols, hist, hist + lines - 1);
+
+    rows.reserve(lines);
+    for (int y = 0; y < lines; ++y) {
+        const Character *line = buf.constData() + y * cols;
+        QString row;
+        row.reserve(cols);
+        for (int x = 0; x < cols; ++x) {
+            // One QChar per CELL keeps column positions absolute (the detector's
+            // rule-count / indent / continuation checks depend on it). A NUL cell
+            // (blank, or the trailing half of a double-width glyph) -> space; a
+            // non-BMP codepoint -> U+FFFD (never part of the ASCII box structure).
+            const wchar_t ch = line[x].character;
+            if (ch == 0)
+                row.append(QLatin1Char(' '));
+            else if (static_cast<quint32>(ch) > 0xFFFF)
+                row.append(QChar(QChar::ReplacementCharacter));
+            else
+                row.append(QChar(static_cast<char16_t>(ch)));
+        }
+        rows.append(row);
+    }
+
+    cursorRow = _currentScreen->getCursorY();
+    cursorCol = _currentScreen->getCursorX();
+}
+
+void Emulation::readableText(int historyLines, QStringList &lines, int &screenStart,
+                             int &cursorRow, int &cursorCol) const
+{
+    lines.clear();
+    screenStart = 0;
+    cursorRow = -1;
+    cursorCol = -1;
+    if (!_currentScreen)
+        return;
+
+    const int screenLines = _currentScreen->getLines();
+    const int cols = _currentScreen->getColumns();
+    if (screenLines <= 0 || cols <= 0)
+        return;
+
+    // getImage() indexes history and screen as one run of lines: history first.
+    const int hist = _currentScreen->getHistLines();
+    const int first = qMax(0, hist - qMax(0, historyLines));
+    const int count = hist + screenLines - first;
+    QVector<Character> buf(count * cols);
+    _currentScreen->getImage(buf.data(), count * cols, first, hist + screenLines - 1);
+
+    // Claude Code draws a SUGGESTED next prompt as faint text (SGR 2) in its input
+    // box, starting at the cursor. Nobody typed it, and a reader would take it for
+    // the person's words, so it is left out.
+    //
+    // The rule is deliberately narrow. Faint text is ordinary output too, and a
+    // pointer-shaped prefix proves nothing: any program can print "> " and faint
+    // text and send the cursor back onto it. So the rule is tied to the one shape
+    // that was measured, in raw captures of Claude Code 2.1.27x, and nothing about
+    // other programs is assumed. ALL of this must hold:
+    //   - the cursor's row starts with U+276F (the pointer) in column 0 and U+00A0
+    //     (a no-break space, not a plain one) in column 1, neither of them faint;
+    //   - the cursor is in column 2, on a cell that is faint and not blank, so the
+    //     faint text starts exactly at the cursor;
+    //   - the row directly above is the box's rule: U+2500 in column 0, and
+    //     nothing but U+2500 and blanks after it;
+    //   - under the cursor's row come rows holding nothing but faint text, or none
+    //     at all, and directly after them the box's closing rule. The captures held
+    //     one-row suggestions only; faint-only rows inside the box are taken to be
+    //     a suggestion that wrapped.
+    // Then the faint cells from the cursor to the end of its row, and the faint
+    // cells of the rows between it and the closing rule, become spaces. Everything
+    // else keeps its faint text: after "$ ", "% " or "> ", in another program's
+    // input box, under a cursor parked on a program's own faint output.
+    //
+    // What is still lost, by choice: the faint text of a program that draws this
+    // exact shape, both rules and the no-break space included, with the cursor on
+    // its first faint cell. And a Claude Code that draws its box differently has
+    // its suggestion read as text again, which is the cheaper of the two mistakes.
+    const int cursorLine = (hist - first) + _currentScreen->getCursorY();
+    const int cursorX = _currentScreen->getCursorX();
+    auto isBlank = [](const Character &c) {
+        return c.character == 0 || c.character == L' ' || c.character == 0x00A0;   // no-break space too
+    };
+    auto isFaint = [](const Character &c) { return (c.rendition & RE_FAINT) != 0; };
+    auto isRuleRow = [&](int y) {
+        if (y >= count || buf.at(y * cols).character != 0x2500)
+            return false;
+        for (int x = 1; x < cols; ++x) {
+            const Character &c = buf.at(y * cols + x);
+            if (c.character != 0x2500 && !isBlank(c)) return false;
+        }
+        return true;
+    };
+    auto isFaintOnlyRow = [&](int y) {
+        bool anyText = false;
+        for (int x = 0; x < cols; ++x) {
+            const Character &c = buf.at(y * cols + x);
+            if (isBlank(c)) continue;
+            if (!isFaint(c)) return false;
+            anyText = true;
+        }
+        return anyText;
+    };
+    int suggestionFromLine = -1, suggestionToLine = -1;
+    if (cursorLine > 0 && cursorLine < count && cursorX == 2 && cols > 2) {
+        const Character &pointer = buf.at(cursorLine * cols);
+        const Character &gap = buf.at(cursorLine * cols + 1);
+        const Character &atCursor = buf.at(cursorLine * cols + 2);
+        const bool inputRow = pointer.character == 0x276F && !isFaint(pointer) &&
+                              gap.character == 0x00A0 && !isFaint(gap) &&
+                              isFaint(atCursor) && !isBlank(atCursor);
+        if (inputRow && isRuleRow(cursorLine - 1)) {
+            int closingRule = cursorLine + 1;
+            while (closingRule < count && isFaintOnlyRow(closingRule))
+                ++closingRule;
+            if (isRuleRow(closingRule)) {
+                suggestionFromLine = cursorLine;
+                suggestionToLine = closingRule - 1;
+            }
+        }
+    }
+    auto isSuggestionCell = [&](int y, int x) {
+        return y >= suggestionFromLine && y <= suggestionToLine && isFaint(buf.at(y * cols + x)) &&
+               (y > suggestionFromLine || x >= cursorX);
+    };
+
+    lines.reserve(count);
+    for (int y = 0; y < count; ++y) {
+        const Character *cell = buf.constData() + y * cols;
+        QString line;
+        line.reserve(cols);
+        bool previousWasWide = false;
+        for (int x = 0; x < cols; ++x) {
+            const Character &c = cell[x];
+            if (isSuggestionCell(y, x)) {
+                line.append(QLatin1Char(' '));
+                previousWasWide = false;
+                continue;
+            }
+            if (c.rendition & RE_EXTENDED_CHAR) {
+                ushort length = 0;
+                const uint *points = ExtendedCharTable::instance.lookupExtendedChar(c.character, length);
+                if (points && length > 0) {
+                    line.append(QString::fromUcs4(reinterpret_cast<const char32_t *>(points), length));
+                    previousWasWide = konsole_wcwidth(static_cast<wchar_t>(points[0])) == 2;
+                    continue;
+                }
+            }
+            const wchar_t ch = c.character;
+            if (ch == 0) {
+                // The second half of a wide glyph is an empty cell, and so is a
+                // cell nothing was ever written to; only the second one is a space.
+                if (!previousWasWide)
+                    line.append(QLatin1Char(' '));
+                previousWasWide = false;
+                continue;
+            }
+            const char32_t point = static_cast<char32_t>(ch);
+            line.append(QString::fromUcs4(&point, 1));
+            previousWasWide = konsole_wcwidth(ch) == 2;
+        }
+        int end = line.size();
+        while (end > 0 && line.at(end - 1) == QLatin1Char(' '))
+            --end;
+        line.truncate(end);
+        lines.append(line);
+    }
+
+    screenStart = hist - first;
+    cursorRow = _currentScreen->getCursorY();
+    cursorCol = _currentScreen->getCursorX();
+}
+
 void Emulation::showBulk()
 {
     _bulkTimer1.stop();
@@ -373,10 +656,22 @@ void Emulation::setImageSize(int lines, int columns)
   if (newSize == screenSize[0] && newSize == screenSize[1])
     return;
 
-  _screen[0]->resizeImage(lines,columns);
+  // When a TUI app is active (alternate screen), skip reflow on the
+  // primary screen — the TUI redraws on SIGWINCH, and the shell redraws
+  // when the user exits. Reflowing the invisible primary screen is
+  // unnecessary and can cause stale size issues.
+  if (_currentScreen == _screen[1])
+    _screen[0]->resizeImageLegacy(lines,columns);
+  else
+    _screen[0]->resizeImage(lines,columns);
   _screen[1]->resizeImage(lines,columns);
 
   emit imageSizeChanged(lines,columns);
+
+  // Column reflow may have rewritten primary HistoryScroll non-append
+  // (resizeImage) — flush mutation observers BEFORE bufferedUpdate so the
+  // Mac-authoritative push pipeline emits its SNAPSHOT before any UI tick.
+  notifyHistoryChangesIfAny();
 
   bufferedUpdate();
 }
@@ -523,4 +818,3 @@ ExtendedCharTable ExtendedCharTable::instance;
 
 
 //#include "Emulation.moc"
-
