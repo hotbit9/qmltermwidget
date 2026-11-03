@@ -39,7 +39,7 @@ namespace Konsole {
 // What the app offers in TLV_CAPS2. Not CAP2_TAB_TARGET: that is a helper's.
 static constexpr uint32_t kAppCapabilities2 =
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
-    CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE;
+    CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B blen][build][TLV items]
@@ -1408,12 +1408,15 @@ void DaemonClient::sendTabRuleList(const QByteArray &payload)
                     static_cast<uint32_t>(payload.size()));
 }
 
-void DaemonClient::sendTabPrefs(quint8 flags)
+void DaemonClient::sendTabPrefs(quint8 flags, quint16 quietSeconds)
 {
     if (!isConnected()) return;
     if (!(_capabilities & CAP_TAB_KEYS)) return;
-    const uint8_t byte = flags;
-    _sendRawMessage(MSG_TAB_PREFS, &byte, 1);
+    // The quiet wait only to a daemon that granted CAP2_QUIET_NOTICE: an older one
+    // takes the flags alone.
+    uint8_t payload[3] = {flags, 0, 0};
+    write_u16_le(payload + 1, quietSeconds);
+    _sendRawMessage(MSG_TAB_PREFS, payload, (_capabilities2 & CAP2_QUIET_NOTICE) ? 3 : 1);
 }
 
 void DaemonClient::sendAutoAnswerPolicy(const QByteArray &uuid, bool enabled)

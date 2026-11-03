@@ -169,9 +169,11 @@ public:
     /// Shared note preferences (MSG_NOTE_PREFS); see NOTE_PREF_CONFIRM_DELETE.
     /// Gated on CAP_NOTE_PREFS.
     void sendNotePrefs(quint8 flags);
-    /// What the person allows AI tools to do in other tabs (TAB_PREF_*). The
-    /// Mac is authoritative: send it on every connect and every change.
-    void sendTabPrefs(quint8 flags);
+    /// What the person allows AI tools to do in other tabs (TAB_PREF_*), and how
+    /// long a tab given work stays quiet before its AI tool is told, in seconds
+    /// (0: never; sent only to a daemon that granted CAP2_QUIET_NOTICE). The Mac
+    /// is authoritative: send it on every connect and every change.
+    void sendTabPrefs(quint8 flags, quint16 quietSeconds);
     /// The person's list of questions an AI tool may answer (MSG_TAB_RULES), as
     /// its payload. Authoritative like the preferences; gated on CAP_TAB_RULES.
     void sendTabRules(const QByteArray &payload);
