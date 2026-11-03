@@ -2858,16 +2858,18 @@ void TerminalDisplay::setFilePathEditorCommand(const QString& cmd)
         _filePathFilter->setEditorCommand(cmd);
 }
 
-// Resolve a file path at a pixel position by scanning the terminal line text.
-// Handles filenames with spaces and wrapped lines by checking filesystem existence.
-// Returns the resolved absolute path, or empty string if no file found.
-// Optionally outputs the match bounds in terminal grid coordinates.
-QString TerminalDisplay::resolveFilePathBoundsAt(int x, int y, int &outStartLine, int &outStartCol, int &outEndLine, int &outEndCol)
+// Find the existing file or folder under a pixel position by scanning the
+// terminal line text (see FilePathFilter::findPathInLine). Handles filenames
+// with spaces and wrapped lines by checking filesystem existence. Outputs the
+// match bounds in terminal grid coordinates.
+bool TerminalDisplay::findFilePathAt(int x, int y, bool acrossWords, FilePathFilter::LinePath &match,
+                                     int &outStartLine, int &outStartCol, int &outEndLine, int &outEndCol)
 {
     outStartLine = outStartCol = outEndLine = outEndCol = 0;
+    match = FilePathFilter::LinePath();
 
     if (!_screenWindow || !_filePathFilter)
-        return QString();
+        return false;
 
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
@@ -2902,109 +2904,53 @@ QString TerminalDisplay::resolveFilePathBoundsAt(int x, int y, int &outStartLine
 
     int adjustedColumn = charColumn + (charLine - firstLine) * columns;
 
-    // Trim trailing whitespace from the end of the full joined text (last line only)
-    while (lineText.endsWith(QLatin1Char(' ')))
-        lineText.chop(1);
-    if (lineText.isEmpty())
-        return QString();
-
-    QString workDir = _filePathFilter->workingDirectory();
-    if (workDir.isEmpty())
-        return QString();
-
-    int end = lineText.length();
-    int startLimit = qMax(0, adjustedColumn - 120);
-    static const QRegularExpression suffixRx(QLatin1String(":(\\d+)(?::(\\d+))?$"));
-
-    // Keep scanning backward to find the longest valid path. A shorter relative
-    // path (e.g. "Library/foo") may match before the full absolute path
-    // ("/Users/.../Library/foo") when the cursor is on a wrapped continuation line.
-    QString bestResolved;
-    int bestTrimStart = 0, bestMatchEnd = 0;
-
-    for (int start = qMin(adjustedColumn, end - 1); start >= startLimit; start--) {
-        QChar c = lineText.at(start);
-        if (c == QLatin1Char('\t') || c == QLatin1Char('|') ||
-            c == QLatin1Char('<') || c == QLatin1Char('>') ||
-            c == QLatin1Char(';') || c == QLatin1Char('(') ||
-            c == QLatin1Char(')'))
-            break;
-
-        QString candidate = lineText.mid(start, end - start).trimmed();
-        if (candidate.length() < 2)
-            continue;
-
-        // Files require a dot (extension); directories require a '/' to avoid false positives
-        bool hasDot = false;
-        {
-            int dotPos = candidate.lastIndexOf(QLatin1Char('.'));
-            hasDot = (dotPos >= 1 && dotPos < candidate.length() - 1);
-        }
-        bool hasSlash = candidate.contains(QLatin1Char('/'));
-        if (!hasDot && !hasSlash)
-            continue;
-
-        QString pathPart = candidate;
-        auto sm = suffixRx.match(candidate);
-        if (sm.hasMatch())
-            pathPart = candidate.left(sm.capturedStart());
-
-        // Strip trailing '/' for directory resolution
-        QString cleanPath = pathPart;
-        while (cleanPath.endsWith(QLatin1Char('/')))
-            cleanPath.chop(1);
-
-        QString resolved;
-        if (QDir::isAbsolutePath(cleanPath))
-            resolved = cleanPath;
-        else
-            resolved = QDir(workDir).absoluteFilePath(cleanPath);
-
-        QFileInfo fi(resolved);
-        if (fi.isFile() || fi.isDir()) {
-            int trimStart = start;
-            while (trimStart < end && lineText.at(trimStart) == QLatin1Char(' '))
-                trimStart++;
-            int matchEnd = trimStart + candidate.length();
-            bestResolved = resolved;
-            bestTrimStart = trimStart;
-            bestMatchEnd = matchEnd;
-        }
+    // On a link, search only up to the end of the line, as before: the word
+    // search would take the /Users of https://host/Users for the local folder.
+    if (acrossWords) {
+        flushPendingFilters(); // consumer: ensure hotspots are fresh
+        Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
+        if (spot && spot->type() == Filter::HotSpot::Link)
+            acrossWords = false;
     }
 
-    if (!bestResolved.isEmpty()) {
-        outStartLine = firstLine + bestTrimStart / columns;
-        outStartCol = bestTrimStart % columns;
-        outEndLine = firstLine + bestMatchEnd / columns;
-        outEndCol = bestMatchEnd % columns;
-        return bestResolved;
-    }
+    if (!FilePathFilter::findPathInLine(lineText, adjustedColumn, _filePathFilter->workingDirectory(),
+                                        acrossWords, match))
+        return false;
 
-    return QString();
+    outStartLine = firstLine + match.start / columns;
+    outStartCol = match.start % columns;
+    outEndLine = firstLine + match.end / columns;
+    outEndCol = match.end % columns;
+    return true;
 }
 
-QString TerminalDisplay::resolveFilePathAt(int x, int y)
+QVariantMap TerminalDisplay::resolveFilePathInfoAt(int x, int y)
 {
+    QVariantMap info;
+    FilePathFilter::LinePath match;
     int sl, sc, el, ec;
-    QString resolved = resolveFilePathBoundsAt(x, y, sl, sc, el, ec);
-    // Append trailing slash for directories so QML can distinguish them
-    if (!resolved.isEmpty() && !resolved.endsWith(QLatin1Char('/')) && QFileInfo(resolved).isDir())
-        resolved += QLatin1Char('/');
-    return resolved;
+    if (!findFilePathAt(x, y, true, match, sl, sc, el, ec))
+        return info;
+    info.insert(QStringLiteral("path"), match.path);
+    info.insert(QStringLiteral("text"), match.text);
+    info.insert(QStringLiteral("line"), match.line);
+    info.insert(QStringLiteral("column"), match.column);
+    info.insert(QStringLiteral("isDir"), match.isDir);
+    return info;
 }
 
 bool TerminalDisplay::resolveAndOpenFileAt(int x, int y)
 {
-    QString resolved = resolveFilePathAt(x, y);
-    if (resolved.isEmpty())
+    FilePathFilter::LinePath match;
+    int sl, sc, el, ec;
+    if (!findFilePathAt(x, y, true, match, sl, sc, el, ec))
         return false;
 
-    QFileInfo fi(resolved);
-    if (fi.isDir()) {
+    if (match.isDir) {
         // Open directories in the platform file manager (Finder on macOS)
-        return QDesktopServices::openUrl(QUrl::fromLocalFile(resolved));
+        return QDesktopServices::openUrl(QUrl::fromLocalFile(match.path));
     }
-    return FilePathFilter::openInEditor(resolved);
+    return FilePathFilter::openInEditor(match.path, match.line, match.column);
 }
 
 QString TerminalDisplay::extractPathTextBoundsAt(int x, int y, int &outStartLine, int &outStartCol, int &outEndLine, int &outEndCol)
@@ -3145,10 +3091,11 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
                         ? _scrollBar->width() : 0);
 
     // First try filesystem-based smart resolve (handles filenames with spaces,
-    // and produces more accurate bounds than regex for complex filenames)
+    // and produces more accurate bounds than regex for complex filenames).
+    // Over ssh the files are not here: keep the search up to the line end.
     int sl, sc, el, ec;
-    QString resolved = resolveFilePathBoundsAt(x, y, sl, sc, el, ec);
-    if (!resolved.isEmpty()) {
+    FilePathFilter::LinePath match;
+    if (findFilePathAt(x, y, !remoteMode, match, sl, sc, el, ec)) {
         _hoverFromSmartResolve = true;
         _hoverStartLine = sl;
         _hoverStartCol = sc;

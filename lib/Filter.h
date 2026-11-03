@@ -318,14 +318,42 @@ public:
         QString _editorCommand;
     };
 
+    /** A path found in a line of text that names an existing file or folder. */
+    struct LinePath
+    {
+        QString path;       // absolute path on disk, without a trailing '/'
+        QString text;       // the text as shown, with any :line[:col] suffix
+        int start = 0;      // index of text in the line
+        int end = 0;        // index just past text
+        int line = 1;
+        int column = 1;
+        bool isDir = false;
+    };
+
     FilePathFilter();
     void setWorkingDirectory(const QString& dir);
     QString workingDirectory() const { return _workingDir; }
     void setEditorCommand(const QString& cmd);
     static bool openInEditor(const QString& resolvedPath, int line = 1, int col = 1, const QString& editorCmd = QString());
+    /** Replaces a leading "~" or "~/" with the home folder. */
+    static QString expandHome(const QString& path);
+    /**
+     * Finds the longest run of @p lineText under the pointer at @p column that
+     * names an existing file or folder. Relative runs resolve against @p workDir.
+     *
+     * Without @p acrossWords, only runs that reach the end of the line are
+     * tried. With it, a run may also end at any of the next few word ends, so
+     * a path with spaces in the middle of a line is found, a leading ~ is the
+     * home folder, and trailing punctuation (a comma, a closing quote) may be
+     * left out. The longest existing run wins.
+     */
+    static bool findPathInLine(const QString& lineText, int column, const QString& workDir,
+                               bool acrossWords, LinePath& result);
 protected:
     RegExpFilter::HotSpot* newHotSpot(int, int, int, int) override;
 private:
+    static bool findPathToLineEnd(const QString& text, int column, const QString& workDir, LinePath& result);
+    static bool findPathAcrossWords(const QString& text, int column, const QString& workDir, LinePath& result);
     QString _workingDir;
     QString _editorCommand;
     static const QRegularExpression FilePathRegExp;

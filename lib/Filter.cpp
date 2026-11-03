@@ -638,6 +638,10 @@ const QRegularExpression FilePathFilter::FilePathRegExp(
         "'[^'\\n]+\\.\\w{1,10}'|"
         "(?:\\./|\\.\\./|/)(?:(?:[\\w.@+\\-\\\\ ]+)/)*[\\w.@+\\-\\\\ ]+\\.\\w{1,10}(?=[\\s:;,\"')>`]|$)|"
         "/(?:[\\w.@+\\-]+/)+[\\w.@+\\-]*(?=[\\s:;,\"')>`]|$)|"
+        // ~ and ~/... as a word of its own: a file with an extension (spaces
+        // allowed, as for /...), else ~ and any folders below it
+        "(?:^|(?<=[\\s\"'`(]))~/(?:(?:[\\w.@+\\-\\\\ ]+)/)*[\\w.@+\\-\\\\ ]+\\.\\w{1,10}(?=[\\s:;,\"')>`]|$)|"
+        "(?:^|(?<=[\\s\"'`(]))~(?:/[\\w.@+\\-]+)*/?(?=[\\s:;,\"')>`]|$)|"
         "(?:(?:[\\w.@+-]+)/)+[\\w.@+-]+\\.\\w{1,10}|"
         "(?:^|(?<=\\s))[\\w@+-][\\w.@+-]*\\.\\w{1,10})"
         "(?::(\\d+)(?::(\\d+))?)?"
@@ -787,6 +791,319 @@ bool FilePathFilter::openInEditor(const QString& resolvedPath, int line, int col
     return QProcess::startDetached(QLatin1String("open"), { resolvedPath });
 }
 
+QString FilePathFilter::expandHome(const QString& path)
+{
+    if (path == QLatin1String("~") || path.startsWith(QLatin1String("~/")))
+        return QDir::homePath() + path.mid(1);
+    return path;
+}
+
+namespace {
+
+// How far the searches reach from the pointer. The line end search keeps its
+// 120 characters to the left. The word search goes up to 256 characters and 8
+// blanks on each side, so a long path is still found from either end.
+const int kLineEndSearchChars = 120;
+const int kWordSearchChars = 256;
+const int kWordSearchBlanks = 8;
+
+bool isPathBreak(QChar c)
+{
+    return c == QLatin1Char('\t') || c == QLatin1Char('|') ||
+           c == QLatin1Char('<') || c == QLatin1Char('>') ||
+           c == QLatin1Char(';');
+}
+
+bool isParen(QChar c)
+{
+    return c == QLatin1Char('(') || c == QLatin1Char(')');
+}
+
+// Ends a path in prose, but is rarely the last character of a name
+bool isTrailingPunctuation(QChar c)
+{
+    switch (c.unicode()) {
+    case '.': case ',': case ';': case ':': case '!': case '?':
+    case ')': case ']': case '}': case '"': case '\'': case '`':
+    case 0x201D: case 0x2019:
+        return true;
+    default:
+        return false;
+    }
+}
+
+const QRegularExpression& lineColumnSuffix()
+{
+    static const QRegularExpression rx(QLatin1String(":(\\d+)(?::(\\d+))?$"));
+    return rx;
+}
+
+void parseLineColumn(const QString& run, QString& pathPart, int& line, int& column)
+{
+    pathPart = run;
+    line = 1;
+    column = 1;
+    const QRegularExpressionMatch sm = lineColumnSuffix().match(run);
+    if (sm.hasMatch()) {
+        pathPart = run.left(sm.capturedStart());
+        line = sm.captured(1).toInt();
+        if (!sm.captured(2).isEmpty())
+            column = sm.captured(2).toInt();
+    }
+}
+
+} // namespace
+
+bool FilePathFilter::findPathInLine(const QString& lineText, int column, const QString& workDir,
+                                    bool acrossWords, LinePath& result)
+{
+    result = LinePath();
+    QString text = lineText;
+    while (text.endsWith(QLatin1Char(' ')))
+        text.chop(1);
+    if (text.isEmpty())
+        return false;
+    return acrossWords ? findPathAcrossWords(text, column, workDir, result)
+                       : findPathToLineEnd(text, column, workDir, result);
+}
+
+// Every start up to 120 characters left of the pointer, always running to the
+// end of the line. Kept as it was for sessions whose files are not on this Mac.
+bool FilePathFilter::findPathToLineEnd(const QString& lineText, int adjustedColumn, const QString& workDir,
+                                       LinePath& result)
+{
+    if (workDir.isEmpty())
+        return false;
+
+    const int end = lineText.length();
+    const int startLimit = qMax(0, adjustedColumn - kLineEndSearchChars);
+    bool found = false;
+
+    // Keep scanning backward to find the longest valid path. A shorter relative
+    // path (e.g. "Library/foo") may match before the full absolute path
+    // ("/Users/.../Library/foo") when the cursor is on a wrapped continuation line.
+    for (int start = qMin(adjustedColumn, end - 1); start >= startLimit; start--) {
+        const QChar c = lineText.at(start);
+        if (isPathBreak(c) || isParen(c))
+            break;
+
+        const QString candidate = lineText.mid(start, end - start).trimmed();
+        if (candidate.length() < 2)
+            continue;
+
+        // Files require a dot (extension); directories require a '/' to avoid false positives
+        bool hasDot = false;
+        {
+            const int dotPos = candidate.lastIndexOf(QLatin1Char('.'));
+            hasDot = (dotPos >= 1 && dotPos < candidate.length() - 1);
+        }
+        const bool hasSlash = candidate.contains(QLatin1Char('/'));
+        if (!hasDot && !hasSlash)
+            continue;
+
+        QString pathPart;
+        int line, col;
+        parseLineColumn(candidate, pathPart, line, col);
+
+        // Strip trailing '/' for directory resolution
+        QString cleanPath = pathPart;
+        while (cleanPath.endsWith(QLatin1Char('/')))
+            cleanPath.chop(1);
+
+        QString resolved;
+        if (QDir::isAbsolutePath(cleanPath))
+            resolved = cleanPath;
+        else
+            resolved = QDir(workDir).absoluteFilePath(cleanPath);
+
+        const QFileInfo fi(resolved);
+        if (fi.isFile() || fi.isDir()) {
+            int trimStart = start;
+            while (trimStart < end && lineText.at(trimStart) == QLatin1Char(' '))
+                trimStart++;
+            result.path = resolved;
+            result.text = candidate;
+            result.start = trimStart;
+            result.end = trimStart + candidate.length();
+            result.line = line;
+            result.column = col;
+            result.isDir = fi.isDir();
+            found = true;
+        }
+    }
+    return found;
+}
+
+// Runs that start at any character left of the pointer and end at the end of
+// one of the next words, or at the end of the line. The longest run that
+// exists wins, so a path with spaces is found from any of its words.
+bool FilePathFilter::findPathAcrossWords(const QString& text, int column, const QString& workDir,
+                                         LinePath& result)
+{
+    const int len = text.length();
+    if (column < 0)
+        return false;
+
+    // getCharacterPosition() rounds to the nearest cell boundary: column c is
+    // the right half of cell c-1 or the left half of cell c. A run must hold
+    // c when that is a word character, else c-1. Past the end of the text,
+    // only runs to the end of the line are tried, as before.
+    const bool onText = column <= len;
+    const int anchor = (column < len && text.at(column) != QLatin1Char(' ')) ? column : column - 1;
+    if (onText && anchor < 0)
+        return false;
+    const int top = onText ? anchor : len - 1;
+
+    // Word ends at or right of the pointer, nearest first
+    QList<int> wordEnds;
+    if (onText) {
+        int e = anchor;
+        while (e < len && text.at(e) == QLatin1Char(' '))
+            ++e;
+        int words = 0;
+        while (e < len) {
+            bool stop = false;
+            while (e < len && text.at(e) != QLatin1Char(' ')) {
+                if (isPathBreak(text.at(e)))
+                    stop = true;
+                ++e;
+            }
+            if (e - anchor > kWordSearchChars)
+                break;
+            wordEnds.append(e);
+            if (stop || ++words > kWordSearchBlanks)
+                break;
+            while (e < len && text.at(e) == QLatin1Char(' '))
+                ++e;
+        }
+    }
+
+    auto resolve = [&workDir](const QString& path) -> QString {
+        const QString expanded = expandHome(path);
+        if (QDir::isAbsolutePath(expanded))
+            return expanded;
+        if (workDir.isEmpty())
+            return QString();
+        return QDir(workDir).absoluteFilePath(expanded);
+    };
+
+    QHash<QString, bool> dirCache;
+    auto isDir = [&dirCache](const QString& path) {
+        const auto it = dirCache.constFind(path);
+        if (it != dirCache.constEnd())
+            return it.value();
+        const bool dir = QFileInfo(path).isDir();
+        dirCache.insert(path, dir);
+        return dir;
+    };
+
+    bool found = false;
+
+    // Tries one run. When the folder holding it does not exist, sets
+    // parentMissing: no longer run from the same start can exist either.
+    auto tryRun = [&](int start, const QString& run, bool& parentMissing) {
+        if (found && run.length() <= result.text.length())
+            return;
+        const bool home = (run == QLatin1String("~"));
+        if (run.length() < 2 && !home)
+            return;
+        // Files require a dot (extension); directories require a '/' to avoid false positives
+        const int dotPos = run.lastIndexOf(QLatin1Char('.'));
+        const bool hasDot = dotPos >= 1 && dotPos < run.length() - 1;
+        if (!hasDot && !home && !run.contains(QLatin1Char('/')))
+            return;
+
+        QString pathPart;
+        int line, col;
+        parseLineColumn(run, pathPart, line, col);
+        QString cleanPath = pathPart;
+        while (cleanPath.endsWith(QLatin1Char('/')))
+            cleanPath.chop(1);
+        if (cleanPath.isEmpty())
+            return;
+
+        const int slash = cleanPath.lastIndexOf(QLatin1Char('/'));
+        if (slash >= 0) {
+            const QString parent = resolve(cleanPath.left(slash + 1));
+            if (parent.isEmpty() || !isDir(parent)) {
+                parentMissing = true;
+                return;
+            }
+        }
+        const QString resolved = resolve(cleanPath);
+        if (resolved.isEmpty())
+            return;
+        const QFileInfo fi(resolved);
+        if (!fi.isFile() && !fi.isDir())
+            return;
+        result.path = resolved;
+        result.text = run;
+        result.start = start;
+        result.end = start + run.length();
+        result.line = line;
+        result.column = col;
+        result.isDir = fi.isDir();
+        found = true;
+    };
+
+    const int lineEndMin = qMax(0, column - kLineEndSearchChars);
+    const int wordMin = qMax(0, top - kWordSearchChars);
+    bool wordStarts = !wordEnds.isEmpty();
+    bool lineEndStarts = true;
+    int blanks = 0;
+    bool inBlank = false;
+
+    for (int s = top; s >= 0; --s) {
+        const QChar c = text.at(s);
+        if (isPathBreak(c))
+            break;
+        if (isParen(c)) {
+            // The line end search stops here. The word search goes on, so
+            // "Report (1).pdf" is found from either side of the parenthesis.
+            lineEndStarts = false;
+            inBlank = false;
+            if (!wordStarts)
+                break;
+            continue;
+        }
+        if (c == QLatin1Char(' ')) {
+            if (!inBlank && ++blanks > kWordSearchBlanks)
+                wordStarts = false;
+            inBlank = true;
+            if (!wordStarts && !lineEndStarts)
+                break;
+            continue;
+        }
+        inBlank = false;
+        if (s < wordMin)
+            wordStarts = false;
+        if (s < lineEndMin)
+            lineEndStarts = false;
+        if (!wordStarts && !lineEndStarts)
+            break;
+
+        bool parentMissing = false;
+        bool lineEndTried = false;
+        if (wordStarts) {
+            for (int e : std::as_const(wordEnds)) {
+                const QString run = text.mid(s, e - s);
+                tryRun(s, run, parentMissing);
+                int n = run.length();
+                while (n > 0 && isTrailingPunctuation(run.at(n - 1)))
+                    --n;
+                if (!parentMissing && n > 0 && n < run.length() && run.at(n - 1) != QLatin1Char(' '))
+                    tryRun(s, run.left(n), parentMissing);
+                lineEndTried = (e == len);
+                if (parentMissing)
+                    break;
+            }
+        }
+        if (lineEndStarts && !parentMissing && !lineEndTried)
+            tryRun(s, text.mid(s, len - s), parentMissing);
+    }
+    return found;
+}
+
 void FilePathFilter::HotSpot::activate(const QString& action)
 {
     QString path = filePath();
@@ -798,10 +1115,10 @@ void FilePathFilter::HotSpot::activate(const QString& action)
         return;
     }
 
-    // Resolve relative paths
-    QString resolvedPath = path;
-    if (!QDir::isAbsolutePath(path) && !_workingDir.isEmpty()) {
-        resolvedPath = QDir(_workingDir).absoluteFilePath(path);
+    // Resolve ~ and relative paths
+    QString resolvedPath = FilePathFilter::expandHome(path);
+    if (!QDir::isAbsolutePath(resolvedPath) && !_workingDir.isEmpty()) {
+        resolvedPath = QDir(_workingDir).absoluteFilePath(resolvedPath);
     }
 
     // Open directories in the platform file manager (Finder on macOS)
