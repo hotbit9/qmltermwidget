@@ -3060,6 +3060,11 @@ bool TerminalDisplay::hasSelection() const
     return _screenWindow && !_screenWindow->selectedText(false).isEmpty();
 }
 
+QString TerminalDisplay::selectedText() const
+{
+    return _screenWindow ? _screenWindow->selectedText(_preserveLineBreaks) : QString();
+}
+
 void TerminalDisplay::copyTextToClipboard(const QString& text)
 {
     QMimeData *data = new QMimeData();

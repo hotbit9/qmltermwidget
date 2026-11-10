@@ -567,6 +567,8 @@ public:
     // (as shown, with any :line:col), line, column, isDir }, or an empty map
     Q_INVOKABLE QVariantMap resolveFilePathInfoAt(int x, int y);
     Q_INVOKABLE bool hasSelection() const;
+    // The selected text as copyClipboard() copies it, or "" when nothing is selected
+    Q_INVOKABLE QString selectedText() const;
     Q_INVOKABLE void copyTextToClipboard(const QString& text);
     Q_INVOKABLE QString extractPathTextAt(int x, int y);
     Q_INVOKABLE int updateHoverHotSpot(int x, int y, bool modifierHeld, bool remoteMode = false);
