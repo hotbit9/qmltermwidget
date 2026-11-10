@@ -67,6 +67,8 @@ Emulation::Emulation() :
 
   QObject::connect(&_bulkTimer1, &QTimer::timeout, this, &Konsole::Emulation::showBulk);
   QObject::connect(&_bulkTimer2, &QTimer::timeout, this, &Konsole::Emulation::showBulk);
+  _heldHistoryTimer.setSingleShot(true);
+  QObject::connect(&_heldHistoryTimer, &QTimer::timeout, this, [this] { heldHistoryTimeout(); });
 
   // listen for mouse status changes
   connect(this, &Konsole::Emulation::programUsesMouseChanged,
@@ -115,6 +117,54 @@ void Emulation::setSuppressPrimaryHistoryGrowth(bool suppress)
     // reach this method.
     if (_screen[0])
         _screen[0]->setSuppressHistoryGrowth(suppress);
+}
+
+void Emulation::setSkipRepaintedHistory(bool on)
+{
+    if (!_screen[0] || _screen[0]->skipRepaintedHistory() == on)
+        return;
+    _screen[0]->setSkipRepaintedHistory(on);  // off: commits what was held
+    if (!on) {
+        _heldHistoryTimer.stop();
+        notifyHistoryChangesIfAny();
+        bufferedUpdate();
+    }
+}
+
+void Emulation::flushHeldHistory()
+{
+    _heldHistoryTimer.stop();
+    if (!_screen[0] || !_screen[0]->hasHeldHistory())
+        return;
+    _screen[0]->flushHeldHistory();
+    notifyHistoryChangesIfAny();
+    bufferedUpdate();
+}
+
+// Held lines wait while a repaint arrives, which takes a few reads at most.
+static const int kHeldHistoryMs = 250;
+
+void Emulation::armHeldHistoryTimer()
+{
+    if (_heldHistoryTimer.isActive() || !_screen[0] || !_screen[0]->hasHeldHistory())
+        return;
+    _heldHistoryGeneration = _screen[0]->heldHistoryGeneration();
+    _heldHistoryTimer.start(kHeldHistoryMs);
+}
+
+void Emulation::heldHistoryTimeout()
+{
+    if (!_screen[0] || !_screen[0]->hasHeldHistory())
+        return;
+    // Lines went into history or were left out since the timer started, and
+    // the oldest held line now came later: give it its own interval. Each
+    // line is held for at most two intervals.
+    if (_screen[0]->heldHistoryGeneration() != _heldHistoryGeneration) {
+        _heldHistoryGeneration = _screen[0]->heldHistoryGeneration();
+        _heldHistoryTimer.start(kHeldHistoryMs);
+        return;
+    }
+    flushHeldHistory();
 }
 
 int Emulation::primaryHistoryLineCount() const
@@ -354,6 +404,10 @@ void Emulation::receiveData(const char* text, int length)
     // pipeline. cat-style line-bursts collapse into one DELTA_APPEND
     // covering all the rows committed during this flush.
     notifyHistoryChangesIfAny();
+
+    // Lines the primary screen still holds back go into history if nothing
+    // decides them soon (setSkipRepaintedHistory()).
+    armHeldHistoryTimer();
 }
 
 //OLDER VERSION

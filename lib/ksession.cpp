@@ -1488,7 +1488,16 @@ QByteArray KSession::captureRenderedScrollbackForPersist() const
 {
     if (!m_session)
         return QByteArray();
+    // Lines held back while a repaint is decided are saved with the rest.
+    if (Konsole::Emulation *emulation = m_session->emulation())
+        emulation->flushHeldHistory();
     return m_session->captureRenderedScrollbackForPersist();
+}
+
+void KSession::setSkipRepaintedHistory(bool on)
+{
+    if (m_session && m_session->emulation())
+        m_session->emulation()->setSkipRepaintedHistory(on);
 }
 
 void KSession::feedScrollback(const QByteArray &data, int rows, int cols)

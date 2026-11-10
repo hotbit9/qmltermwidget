@@ -29,10 +29,12 @@
 #include <unistd.h>
 #include <cstring>
 #include <cctype>
+#include <deque>
 
 // Qt
 #include <QTextStream>
 #include <QDate>
+#include <QHash>
 
 // KDE
 //#include <kdebug.h>
@@ -63,6 +65,352 @@ Character Screen::defaultChar = Character(' ',
         DEFAULT_RENDITION);
 
 //#define REVERSE_WRAPPED_LINES  // for wrapped line debug
+
+// ---------------------------------------------------------------------------
+// HistoryRepaintFilter
+//
+// Some programs drawing in the main screen (AI command-line tools among them)
+// repaint all of their output after erasing only the visible rows. When that
+// output is taller than the window, its rows above the window are already in
+// history, and the repaint scrolls them in a second time, right after the
+// first copy (measured: a 410-line block twice, back to back).
+//
+// The filter sees each line on its way into history and leaves out a run
+// that repeats the newest lines of history line for line:
+//   - It keeps a hash of each of the last kWindow lines that went into
+//     history and, for lines with a letter or digit ("content" lines), where
+//     each hash was. Nothing scans history itself.
+//   - A run begins only at a content line, matched to an earlier copy of it,
+//     and takes in the blank or border lines held just before it when they
+//     repeat the lines before that copy. Lines are held, not yet in history,
+//     while a run is followed.
+//   - A run is left out only when it reaches the newest line of history (the
+//     repeat sits right after its first copy), is at least kMinLines long
+//     with kMinContent content lines that are not all the same, holds every
+//     content line held so far, and is not one short block said over and
+//     over. The lines after it are then taken afresh.
+//   - Every other line goes into history unchanged and in order: a run that
+//     breaks off, or never reaches the newest line, gives back all it held.
+//     The owner commits held lines after a short while without a decision.
+// ---------------------------------------------------------------------------
+namespace Konsole
+{
+
+class HistoryRepaintFilter
+{
+public:
+    struct Line
+    {
+        QVector<Character> cells;
+        quint64 hash = 0;
+        bool wrapped = false;
+        bool content = false;
+    };
+
+    // Newest history lines a repeat is compared with: a few thousand, as a
+    // measured repaint repeated 410 lines and an output can be many windows tall.
+    static constexpr int kWindow = 4096;
+    static constexpr int kMinLines = 4;
+    static constexpr int kMinContent = 2;
+    // Blank or border lines held ahead of a line that may begin a run.
+    static constexpr int kLeadIn = 32;
+    // Earlier copies of one line tried (newest first), and runs followed at once.
+    static constexpr int kMaxCandidates = 32;
+    static constexpr int kMaxRuns = 64;
+
+    // A line that went into history without being offered.
+    void record(const Character* cells, int count, bool wrapped)
+    {
+        quint64 hash = 0;
+        bool content = false;
+        key(cells, count, wrapped, hash, content);
+        remember(hash, content);
+    }
+
+    // A line on its way into history. Appends to `commit`, in order, the
+    // lines that go into history now; this line may be among them, be held,
+    // or be left out with the run it completes.
+    void offer(const QVector<Character>& cells, bool wrapped, QVector<Line>& commit);
+
+    // Every held line, in order, for history.
+    void takeHeld(QVector<Line>& commit)
+    {
+        _runs.clear();
+        commitHeld(_held.size(), commit);
+    }
+
+    // Forget everything, held lines included.
+    void clear()
+    {
+        _ring.clear();
+        _next = 0;
+        _where.clear();
+        _held.clear();
+        _runs.clear();
+        _firstContent = -1;
+        ++_generation;
+    }
+
+    bool hasHeld() const { return !_held.isEmpty(); }
+    quint64 generation() const { return _generation; }
+
+private:
+    struct Entry
+    {
+        quint64 hash = 0;
+        bool content = false;
+    };
+    struct Run
+    {
+        int start;              // index in _held of its first line
+        qint64 source;          // number of the history line _held[start] repeats
+        int content;            // its content lines
+        quint64 someContent;    // the hash of one of them
+        bool distinct;          // whether another one differs from that
+    };
+
+    static void key(const Character* cells, int count, bool wrapped,
+                    quint64& hash, bool& content);
+    static void addContent(Run& run, const Line& line);
+    qint64 oldest() const { return qMax<qint64>(0, _next - kWindow); }
+    const Entry& at(qint64 number) const { return _ring[int(number % kWindow)]; }
+    void remember(quint64 hash, bool content);
+    void commitHeld(int count, QVector<Line>& commit);
+    void settle(int end, QVector<Line>& commit);
+    bool startRuns(int i, QVector<Line>& commit);
+    bool accepted(const Run& run, int end) const;
+    void dropFrom(int start, QVector<Line>& commit);
+
+    QVector<Entry> _ring;   // kWindow entries once anything is remembered
+    qint64 _next = 0;       // number the next remembered line gets
+    // Hash of a content line -> numbers of the lines in the window with it, oldest first.
+    QHash<quint64, std::deque<qint64>> _where;
+    QVector<Line> _held;
+    QVector<Run> _runs;     // runs being followed; nothing is committed meanwhile
+    int _firstContent = -1; // index in _held of the first content line, -1 for none
+    quint64 _generation = 0;
+};
+
+void HistoryRepaintFilter::key(const Character* cells, int count, bool wrapped,
+                               quint64& hash, bool& content)
+{
+    // Trailing blanks do not count: the same text can end in more or fewer.
+    int end = count;
+    while (end > 0) {
+        const Character& c = cells[end - 1];
+        if ((c.rendition & RE_EXTENDED_CHAR) || (c.character != ' ' && c.character != 0))
+            break;
+        --end;
+    }
+    quint64 h = wrapped ? 0x84222325cbf29ce4ULL : 0xcbf29ce484222325ULL;
+    bool text = false;
+    for (int k = 0; k < end; ++k) {
+        const Character& c = cells[k];
+        const bool extended = c.rendition & RE_EXTENDED_CHAR;
+        const quint32 ch = quint32(c.character);
+        h ^= quint64(ch) | (extended ? (quint64(1) << 32) : 0);
+        h *= 0x9E3779B97F4A7C15ULL;
+        h ^= h >> 29;
+        // A letter or digit; never a space, punctuation or box drawing.
+        if (!text && !extended)
+            text = QChar::isLetterOrNumber(char32_t(ch));
+    }
+    h ^= quint64(end);
+    h *= 0x9E3779B97F4A7C15ULL;
+    hash = h ^ (h >> 31);
+    content = text;
+}
+
+void HistoryRepaintFilter::addContent(Run& run, const Line& line)
+{
+    if (!line.content)
+        return;
+    if (run.content == 0)
+        run.someContent = line.hash;
+    else if (line.hash != run.someContent)
+        run.distinct = true;
+    ++run.content;
+}
+
+void HistoryRepaintFilter::remember(quint64 hash, bool content)
+{
+    if (_ring.isEmpty())
+        _ring.resize(kWindow);
+    Entry& slot = _ring[int(_next % kWindow)];
+    if (_next >= kWindow && slot.content) {
+        // The line leaving the window is the oldest one with its hash.
+        const qint64 leaving = _next - kWindow;
+        auto it = _where.find(slot.hash);
+        if (it != _where.end()) {
+            while (!it->empty() && it->front() <= leaving)
+                it->pop_front();
+            if (it->empty())
+                _where.erase(it);
+        }
+    }
+    slot.hash = hash;
+    slot.content = content;
+    if (content)
+        _where[hash].push_back(_next);
+    ++_next;
+}
+
+void HistoryRepaintFilter::commitHeld(int count, QVector<Line>& commit)
+{
+    if (count <= 0)
+        return;
+    for (int k = 0; k < count; ++k) {
+        remember(_held[k].hash, _held[k].content);
+        commit.append(std::move(_held[k]));
+    }
+    _held.remove(0, count);
+    _firstContent = -1;
+    for (int k = 0; k < _held.size(); ++k) {
+        if (_held[k].content) {
+            _firstContent = k;
+            break;
+        }
+    }
+    ++_generation;
+}
+
+// Commit what is held before `end`, except the blank or border lines right
+// before it (at most kLeadIn), which may still lead a run.
+void HistoryRepaintFilter::settle(int end, QVector<Line>& commit)
+{
+    int keep = end;
+    while (keep > 0 && !_held[keep - 1].content && end - keep < kLeadIn)
+        --keep;
+    commitHeld(keep, commit);
+}
+
+void HistoryRepaintFilter::dropFrom(int start, QVector<Line>& commit)
+{
+    _runs.clear();
+    commitHeld(start, commit);  // blank or border lines that did not repeat
+    _held.clear();
+    _firstContent = -1;
+    ++_generation;
+}
+
+bool HistoryRepaintFilter::accepted(const Run& run, int end) const
+{
+    const int n = end - run.start;
+    if (n < kMinLines || run.content < kMinContent || !run.distinct)
+        return false;
+    // One short block said over and over (a line printed many times) repeats
+    // itself, not an earlier copy: refuse a run whose smallest period is at
+    // most half its length.
+    QVarLengthArray<int, 512> border(n);
+    border[0] = 0;
+    for (int q = 1; q < n; ++q) {
+        const quint64 h = _held[run.start + q].hash;
+        int k = border[q - 1];
+        while (k > 0 && h != _held[run.start + k].hash)
+            k = border[k - 1];
+        if (h == _held[run.start + k].hash)
+            ++k;
+        border[q] = k;
+    }
+    return 2 * (n - border[n - 1]) > n;
+}
+
+bool HistoryRepaintFilter::startRuns(int i, QVector<Line>& commit)
+{
+    const auto found = _where.constFind(_held[i].hash);
+    if (found == _where.constEnd())
+        return false;
+    const std::deque<qint64>& seen = *found;
+    int tried = 0;
+    for (auto it = seen.rbegin(); it != seen.rend() && tried < kMaxCandidates; ++it, ++tried) {
+        const qint64 copy = *it;
+        if (copy < oldest())
+            break;
+        const qint64 diagonal = copy - i;
+        bool followed = false;
+        for (const Run& run : std::as_const(_runs)) {
+            if (run.source - run.start == diagonal) {
+                followed = true;
+                break;
+            }
+        }
+        if (followed)
+            continue;
+        Run run{i, copy, 0, 0, false};
+        addContent(run, _held[i]);
+        while (run.start > 0 && run.source > oldest()
+               && at(run.source - 1).hash == _held[run.start - 1].hash) {
+            --run.start;
+            --run.source;
+            addContent(run, _held[run.start]);
+        }
+        if (run.start > _firstContent)
+            continue;   // a held content line before it is not part of it
+        if (copy + 1 == _next) {
+            // Already at the newest line of history: decided now.
+            if (accepted(run, i + 1)) {
+                dropFrom(run.start, commit);
+                return true;
+            }
+            continue;
+        }
+        if (_runs.size() >= kMaxRuns)
+            break;
+        _runs.append(run);
+    }
+    return false;
+}
+
+void HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
+                                 QVector<Line>& commit)
+{
+    const bool wasHolding = !_held.isEmpty();
+    Line line;
+    line.cells = cells;
+    line.wrapped = wrapped;
+    key(cells.constData(), cells.size(), wrapped, line.hash, line.content);
+    _held.append(std::move(line));
+    int i = _held.size() - 1;
+    if (_firstContent < 0 && _held[i].content)
+        _firstContent = i;
+
+    if (!_runs.isEmpty()) {
+        const Line& l = _held[i];
+        int kept = 0;
+        for (int r = 0; r < _runs.size(); ++r) {
+            Run run = _runs[r];
+            const qint64 number = run.source + (i - run.start);
+            if (number >= _next || at(number).hash != l.hash)
+                continue;   // broke off
+            addContent(run, l);
+            if (number + 1 == _next) {
+                // Reached the newest line of history: nothing left to match.
+                if (accepted(run, i + 1)) {
+                    dropFrom(run.start, commit);
+                    return;
+                }
+                continue;
+            }
+            _runs[kept++] = run;
+        }
+        _runs.resize(kept);
+        if (_runs.isEmpty()) {
+            // Every run broke off here: what they held goes into history.
+            settle(i, commit);
+            i = _held.size() - 1;
+        }
+    }
+
+    if (_held[i].content && startRuns(i, commit))
+        return;
+
+    if (_runs.isEmpty())
+        settle(_held.size(), commit);
+    if (!wasHolding && !_held.isEmpty())
+        ++_generation;
+}
+
+} // namespace Konsole
 
     Screen::Screen(int l, int c)
 : lines(l),
@@ -351,6 +699,13 @@ void Screen::resizeImage(int new_lines, int new_columns)
     }
 
     // --- REFLOW PATH ---
+
+    // Held lines belong to the history about to be reflowed, and what the
+    // repaint filter remembers no longer matches history afterwards.
+    if (_repaintFilter) {
+        flushHeldHistory();
+        _repaintFilterStale = true;
+    }
 
     const int oldColumns = columns;
     const int oldLines = lines;
@@ -842,6 +1197,12 @@ void Screen::resizeImageLegacy(int new_lines, int new_columns)
 
     if (cuY > new_lines-1)
     { // attempt to preserve focus and lines
+        // Rows pushed out by the resize go straight into history, after any
+        // held line; the repaint filter re-reads history before the next one.
+        if (_repaintFilter) {
+            flushHeldHistory();
+            _repaintFilterStale = true;
+        }
         _bottomMargin = lines-1; // Temporary, scoped to the scrollUp loop.
         for (int i = 0; i < cuY-(new_lines-1); i++)
         {
@@ -852,8 +1213,8 @@ void Screen::resizeImageLegacy(int new_lines, int new_columns)
             // because a remote client mirrors HistoryScroll separately from
             // the active screen. Preserve normal shell behavior for full-screen
             // margins.
-            if (!_isAlternateScreen && !hasCustomScrollRegion)
-                addHistLine();
+            if (!_isAlternateScreen && !hasCustomScrollRegion && hasScroll())
+                commitHistLine(screenLines[0], lineProperties[0] & LINE_WRAPPED);
             scrollUp(0,1);
         }
     }
@@ -1999,12 +2360,82 @@ void Screen::addHistLine()
     // add line to history buffer
     // we have to take care about scrolling, too...
 
-    if (hasScroll())
+    if (!hasScroll())
+        return;
+
+    const bool wrapped = lineProperties[0] & LINE_WRAPPED;
+    if (!_repaintFilter) {
+        commitHistLine(screenLines[0], wrapped);
+        return;
+    }
+    if (_repaintFilterStale)
+        refillRepaintFilter();
+    QVector<HistoryRepaintFilter::Line> lines;
+    _repaintFilter->offer(screenLines[0], wrapped, lines);
+    for (const HistoryRepaintFilter::Line& line : std::as_const(lines))
+        commitHistLine(line.cells, line.wrapped);
+}
+
+void Screen::setSkipRepaintedHistory(bool on)
+{
+    if (on == (_repaintFilter != nullptr))
+        return;
+    if (on) {
+        _repaintFilter = std::make_unique<HistoryRepaintFilter>();
+        _repaintFilterStale = true;    // filled from the history there is now
+    } else {
+        flushHeldHistory();
+        _repaintFilter.reset();
+        _repaintFilterStale = false;
+    }
+}
+
+bool Screen::hasHeldHistory() const
+{
+    return _repaintFilter && _repaintFilter->hasHeld();
+}
+
+quint64 Screen::heldHistoryGeneration() const
+{
+    return _repaintFilter ? _repaintFilter->generation() : 0;
+}
+
+void Screen::flushHeldHistory()
+{
+    if (!_repaintFilter || !_repaintFilter->hasHeld())
+        return;
+    QVector<HistoryRepaintFilter::Line> lines;
+    _repaintFilter->takeHeld(lines);
+    if (!hasScroll())
+        return;
+    for (const HistoryRepaintFilter::Line& line : std::as_const(lines))
+        commitHistLine(line.cells, line.wrapped);
+}
+
+// Only ever called with nothing held: every place that marks the filter stale
+// commits or discards the held lines first.
+void Screen::refillRepaintFilter()
+{
+    _repaintFilterStale = false;
+    _repaintFilter->clear();
+    const int total = history->getLines();
+    QVector<Character> cells;
+    for (int line = qMax(0, total - HistoryRepaintFilter::kWindow); line < total; ++line) {
+        const int length = history->getLineLen(line);
+        cells.resize(length);
+        if (length > 0)
+            history->getCells(line, 0, length, cells.data());
+        _repaintFilter->record(cells.constData(), length, history->isWrappedLine(line));
+    }
+}
+
+void Screen::commitHistLine(const QVector<Character>& cells, bool wrapped)
+{
     {
         int oldHistLines = history->getLines();
 
-        history->addCellsVector(screenLines[0]);
-        history->addLine( lineProperties[0] & LINE_WRAPPED );
+        history->addCellsVector(cells);
+        history->addLine(wrapped);
 
         int newHistLines = history->getLines();
 
@@ -2073,6 +2504,13 @@ void Screen::appendHistoricalCells(const QVector<Character> &cells, bool wrapped
     if (!hasScroll())
         return;
 
+    // Restored rows go after anything held, and are read into the repaint
+    // filter with the rest of history before the next live line.
+    if (_repaintFilter) {
+        flushHeldHistory();
+        _repaintFilterStale = true;
+    }
+
     int oldHistLines = history->getLines();
 
     history->addCellsVector(cells);
@@ -2132,6 +2570,16 @@ void Screen::appendHistoricalCells(const QVector<Character> &cells, bool wrapped
 void Screen::setScroll(const HistoryType& t , bool copyPreviousScroll)
 {
     clearSelection();
+
+    // Held lines go with the history they were headed for: carried over with
+    // it, or gone when it is emptied (\e[3J, Clear Scrollback).
+    if (_repaintFilter) {
+        if (copyPreviousScroll)
+            flushHeldHistory();
+        else
+            _repaintFilter->clear();
+        _repaintFilterStale = true;
+    }
 
     if ( copyPreviousScroll )
         history = t.scroll(history);

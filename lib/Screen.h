@@ -29,6 +29,8 @@
 #include <QTextStream>
 #include <QVarLengthArray>
 
+#include <memory>
+
 // Konsole
 #include "Character.h"
 #include "History.h"
@@ -45,6 +47,7 @@ namespace Konsole
 {
 
 class TerminalCharacterDecoder;
+class HistoryRepaintFilter;
 
 /**
     \brief An image of characters with associated attributes.
@@ -433,6 +436,28 @@ public:
     void setSuppressHistoryGrowth(bool suppress) { _suppressHistoryGrowth = suppress; }
     bool suppressHistoryGrowth() const { return _suppressHistoryGrowth; }
 
+    /**
+     * Keep a program's repaint out of history. A program drawing in the main
+     * screen may redraw all of its output after erasing only the visible
+     * rows; when that output is taller than the window, its top part scrolls
+     * into history a second time, right after the first copy. While this is
+     * on, a run of lines that repeats the newest lines of history line for
+     * line is left out of history (see HistoryRepaintFilter in Screen.cpp for
+     * the rules). The screen itself is never changed. Lines are held while
+     * that is decided; turning this off commits every held line.
+     */
+    void setSkipRepaintedHistory(bool on);
+    bool skipRepaintedHistory() const { return _repaintFilter != nullptr; }
+    /** Whether lines are held, not yet in history, while a repeat is decided. */
+    bool hasHeldHistory() const;
+    /**
+     * Changes whenever the oldest held line changes, so that a caller timing
+     * how long lines have been held can tell a new hold from the old one.
+     */
+    quint64 heldHistoryGeneration() const;
+    /** Commit every held line to history, in the order it arrived. */
+    void flushHeldHistory();
+
     // ---- HistoryScroll mutation tracking (Mac-authoritative scrollback) ----
     //
     // Plain ints incremented on every meaningful HistoryScroll mutation. The
@@ -687,6 +712,11 @@ private:
     void scrollDown(int from, int i);
 
     void addHistLine();
+    // Put one line into HistoryScroll, with the counters and selection shift
+    // every history append needs. hasScroll() must be true.
+    void commitHistLine(const QVector<Character>& cells, bool wrapped);
+    // Re-read the newest history into _repaintFilter (see _repaintFilterStale).
+    void refillRepaintFilter();
 
     void initTabStops();
 
@@ -725,6 +755,11 @@ private:
     // Gate addHistLine(): when true, scrollUp() will not push the top screen
     // line into history. See setSuppressHistoryGrowth().
     bool _suppressHistoryGrowth = false;
+    // Set while setSkipRepaintedHistory() is on. Stale when history was
+    // rewritten other than by appending (column reflow, clear, new backend,
+    // restored rows): it is refilled from history before the next line.
+    std::unique_ptr<HistoryRepaintFilter> _repaintFilter;
+    bool _repaintFilterStale = false;
 
     // History mutation counters used by the Mac-authoritative scrollback
     // delta/snapshot push pipeline. See historyAppendCounter() above for the

@@ -285,6 +285,20 @@ public:
   void setSuppressPrimaryHistoryGrowth(bool suppress);
 
   /**
+   * Leave a program's repaint out of the primary screen's history: see
+   * Screen::setSkipRepaintedHistory(). Set while an AI tool is in the
+   * foreground. Lines the screen holds while it decides are committed when
+   * this is turned off, or after a short while without a decision.
+   */
+  void setSkipRepaintedHistory(bool on);
+
+  /**
+   * Commit every line the primary screen holds back from history, and tell
+   * the history observers and views. Done before history is saved.
+   */
+  void flushHeldHistory();
+
+  /**
    * Returns the number of HistoryScroll lines currently held by the
    * **primary** screen (_screen[0]). Cheap, side-effect-free read used
    * by Session::initSession's replayBegan handler to decide whether
@@ -648,6 +662,13 @@ private:
   int _lastHistAppendCounter  = 0;
   int _lastHistRebuiltCounter = 0;
   int _lastHistDroppedCounter = 0;
+
+  // Commits the lines the primary screen holds back from history once its
+  // oldest held line has waited a full interval (heldHistoryTimeout()).
+  QTimer _heldHistoryTimer{this};
+  quint64 _heldHistoryGeneration = 0;
+  void armHeldHistoryTimer();
+  void heldHistoryTimeout();
 };
 
 }

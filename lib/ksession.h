@@ -341,6 +341,12 @@ public:
     Q_INVOKABLE void setAutoAnswerEnabled(bool enabled);
 
     /**
+     * Leave a program's repaint out of history (Emulation::setSkipRepaintedHistory):
+     * set from QML while an AI tool is in the foreground of this session.
+     */
+    Q_INVOKABLE void setSkipRepaintedHistory(bool on);
+
+    /**
      * Seed THIS session's enabled trigger phrases from the app-wide settings
      * list's checkbox states (AutoAnswerPhrase::id values). Called once from QML
      * when the session starts.
