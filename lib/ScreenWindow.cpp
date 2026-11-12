@@ -275,7 +275,10 @@ void ScreenWindow::notifyOutputChanged()
 {
     const int scrolledLines = _screen->scrolledLines();
     const int droppedLines = _screen->droppedLines();
-    const bool viewportMovedByOutput = scrolledLines != 0 || droppedLines != 0;
+    // Lines the repaint filter held back and committed later push the live
+    // screen down without a scroll; the window must follow them too.
+    const bool viewportMovedByOutput = scrolledLines != 0 || droppedLines != 0
+                                       || _screen->lateHistoryLines() != 0;
 
     // move window to the bottom of the screen and update scroll count
     // if this window is currently tracking the bottom of the screen

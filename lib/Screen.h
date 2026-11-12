@@ -651,6 +651,16 @@ public:
     void resetDroppedLines();
 
     /**
+     * Returns the number of lines that went into history without the image
+     * scrolling, since the last call to resetLateHistoryLines(): lines held
+     * back by setSkipRepaintedHistory() and committed later. The live screen
+     * sits that much further down, so a window following the output moves
+     * down with it.
+     */
+    int lateHistoryLines() const { return _lateHistoryLines; }
+    void resetLateHistoryLines() { _lateHistoryLines = 0; }
+
+    /**
       * Fills the buffer @p dest with @p count instances of the default (ie. blank)
       * Character style.
       */
@@ -747,6 +757,7 @@ private:
     QRect _lastScrolledRegion;
 
     int _droppedLines;
+    int _lateHistoryLines = 0;  // see lateHistoryLines()
 
     QVarLengthArray<LineProperty,64> lineProperties;
 

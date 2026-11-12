@@ -675,6 +675,7 @@ void Emulation::showBulk()
 
     _currentScreen->resetScrolledLines();
     _currentScreen->resetDroppedLines();
+    _currentScreen->resetLateHistoryLines();
 }
 
 void Emulation::bufferedUpdate()

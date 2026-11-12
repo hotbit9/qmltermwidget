@@ -2410,6 +2410,7 @@ void Screen::flushHeldHistory()
         return;
     for (const HistoryRepaintFilter::Line& line : std::as_const(lines))
         commitHistLine(line.cells, line.wrapped);
+    _lateHistoryLines += int(lines.size());
 }
 
 // Only ever called with nothing held: every place that marks the filter stale
