@@ -2251,7 +2251,41 @@ QRect TerminalDisplay::imageToWidget(const QRect& imageArea) const
 
 void TerminalDisplay::updateCursor()
 {
-  QRect cursorRect = imageToWidget( QRect(cursorPosition(),QSize(1,1)) );
+  // Repaint the cell the cursor is DRAWN in: the RE_CURSOR cell of _image.
+  // Screen::getImage() marks it on the screen cursor row plus the number of
+  // history lines the window shows above the screen, while cursorPosition() is
+  // in screen coordinates. The two differ whenever the window is not at the
+  // bottom (scrolled back, or following output one line short of it). The blink
+  // then repainted a cell above the cursor and the block stayed solid; one line
+  // short, the dirty rect's 1px margin reached the cursor's top pixel row, which
+  // alone blinked. The screen cell is checked first (the usual case); when
+  // _image holds no cursor (hidden, or outside the window), the screen cell is
+  // repainted as before.
+  QPoint cell = cursorPosition();
+  if (_image)
+  {
+    const bool atScreenCell = cell.x() >= 0 && cell.x() < _usedColumns
+                              && cell.y() >= 0 && cell.y() < _usedLines
+                              && (_image[loc(cell.x(),cell.y())].rendition & RE_CURSOR);
+    if (!atScreenCell)
+    {
+      bool found = false;
+      for (int y = 0; y < _usedLines && !found; y++)
+      {
+        for (int x = 0; x < _usedColumns; x++)
+        {
+          if (_image[loc(x,y)].rendition & RE_CURSOR)
+          {
+            cell = QPoint(x, y);
+            found = true;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  QRect cursorRect = imageToWidget( QRect(cell,QSize(1,1)) );
   update(cursorRect);
 }
 
