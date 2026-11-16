@@ -25,6 +25,7 @@
 
 // C++
 #include <cmath>
+#include <QMetaMethod>
 #include <cstdio>
 
 // Qt
@@ -509,8 +510,8 @@ TerminalDisplay::TerminalDisplay(QQuickItem *parent)
 
   // add URL and file path filters to the filter chain
   auto *urlFilter = new UrlFilter();
-  connect(urlFilter, &UrlFilter::activated, this, [](const QUrl& url, bool /*fromContextMenu*/) {
-      QDesktopServices::openUrl(url);
+  connect(urlFilter, &UrlFilter::activated, this, [this](const QUrl& url, bool /*fromContextMenu*/) {
+      openLink(url);
   });
   _filterChain->addFilter(urlFilter);
   _filePathFilter = new FilePathFilter();
@@ -2655,6 +2656,17 @@ int TerminalDisplay::hotSpotTypeAt(int x, int y)
     return spot ? static_cast<int>(spot->type()) : 0;
 }
 
+void TerminalDisplay::openLink(const QUrl &url)
+{
+    const QString scheme = url.scheme().toLower();
+    if ((scheme == QLatin1String("http") || scheme == QLatin1String("https"))
+            && isSignalConnected(QMetaMethod::fromSignal(&TerminalDisplay::webLinkActivated))) {
+        emit webLinkActivated(url);
+        return;
+    }
+    QDesktopServices::openUrl(url);
+}
+
 bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
 {
     flushPendingFilters(); // consumer: ensure hotspots are fresh
@@ -2676,7 +2688,7 @@ bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
                     if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
                         if (!fullUrl.contains(QLatin1String("://")))
                             fullUrl.prepend(QLatin1String("http://"));
-                        QDesktopServices::openUrl(QUrl(fullUrl));
+                        openLink(QUrl(fullUrl));
                         return true;
                     }
                 }
@@ -2696,7 +2708,7 @@ bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
         if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
             if (!contUrl.contains(QLatin1String("://")))
                 contUrl.prepend(QLatin1String("http://"));
-            QDesktopServices::openUrl(QUrl(contUrl));
+            openLink(QUrl(contUrl));
             return true;
         }
     }

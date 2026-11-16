@@ -558,6 +558,10 @@ public:
 
     Q_INVOKABLE int hotSpotTypeAt(int x, int y);
     Q_INVOKABLE bool activateHotSpotAt(int x, int y, const QString& action = QString());
+    /// Opens a link the user activated: an http or https one through
+    /// webLinkActivated when something is connected to it, any other with the
+    /// system's handler.
+    void openLink(const QUrl &url);
     Q_INVOKABLE QString hotSpotFilePathAt(int x, int y);
     Q_INVOKABLE QString hotSpotTextAt(int x, int y);
     Q_INVOKABLE void setFilePathWorkDir(const QString& dir);
@@ -716,6 +720,13 @@ public slots:
     void simulateMouseDoubleClick(int x, int y, int button, int buttons, int modifiers);
 
 signals:
+
+    /**
+     * Emitted for an http or https link the user opened (a click on it, or
+     * its menu), in place of opening it with the system's handler, when
+     * something is connected.
+     */
+    void webLinkActivated(const QUrl &url);
 
     /**
      * Emitted when the user presses a key whilst the terminal widget has focus.
