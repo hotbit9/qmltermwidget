@@ -80,6 +80,7 @@
 //#include <config-apps.h>
 #include "Filter.h"
 #include "konsole_wcwidth.h"
+#include "Screen.h"
 #include "ScreenWindow.h"
 #include "TerminalCharacterDecoder.h"
 
@@ -1841,6 +1842,36 @@ QPoint TerminalDisplay::cursorPosition() const
         return {0,0};
 }
 
+QPoint TerminalDisplay::cursorCell() const
+{
+  // Screen::getImage() marks the cursor (RE_CURSOR) on its screen row plus the
+  // number of history lines the window shows above the screen, while
+  // cursorPosition() is in screen coordinates. The two differ whenever the
+  // window is not at the bottom (scrolled back, or following output one line
+  // short of it), so anything placed at the cursor (the blink repaint, the input
+  // method's composition text and cursor rectangle) uses the marked cell. The
+  // screen cell is checked first (the usual case); when _image holds no cursor
+  // (hidden, or outside the window), the screen cell is returned as before.
+  const QPoint screenCell = cursorPosition();
+  if (!_image)
+    return screenCell;
+
+  if (screenCell.x() >= 0 && screenCell.x() < _usedColumns
+      && screenCell.y() >= 0 && screenCell.y() < _usedLines
+      && (_image[loc(screenCell.x(),screenCell.y())].rendition & RE_CURSOR))
+    return screenCell;
+
+  for (int y = 0; y < _usedLines; y++)
+  {
+    for (int x = 0; x < _usedColumns; x++)
+    {
+      if (_image[loc(x,y)].rendition & RE_CURSOR)
+        return QPoint(x, y);
+    }
+  }
+  return screenCell;
+}
+
 QRect TerminalDisplay::preeditRect() const
 {
     const int preeditLength = string_width(_inputMethodData.preeditString);
@@ -1848,8 +1879,11 @@ QRect TerminalDisplay::preeditRect() const
     if ( preeditLength == 0 )
         return {};
 
-    return QRect(_leftMargin + _fontWidth*cursorPosition().x(),
-                 _topMargin + _fontHeight*cursorPosition().y(),
+    // At the cell the cursor is drawn in, not its screen cell, so the
+    // composition covers the cursor also when the window is not at the bottom.
+    const QPoint cell = cursorCell();
+    return QRect(_leftMargin + _fontWidth*cell.x(),
+                 _topMargin + _fontHeight*cell.y(),
                  _fontWidth*preeditLength,
                  _fontHeight);
 }
@@ -1859,12 +1893,19 @@ void TerminalDisplay::drawInputMethodPreeditString(QPainter& painter , const QRe
     if ( _inputMethodData.preeditString.empty() )
         return;
 
-    const QPoint cursorPos = cursorPosition();
+    const QPoint cursorPos = cursorCell();
 
     bool invertColors = false;
     const QColor background = _colorTable[DEFAULT_BACK_COLOR].color;
     const QColor foreground = _colorTable[DEFAULT_FORE_COLOR].color;
-    const Character* style = &_image[loc(cursorPos.x(),cursorPos.y())];
+    // The composition takes the attributes of the cell it covers. The screen
+    // cell cursorCell() falls back to is not sure to lie inside the image, so
+    // outside it the default attributes are used.
+    static const Character defaultStyle;
+    const bool inImage = _image
+                         && cursorPos.x() >= 0 && cursorPos.x() < _usedColumns
+                         && cursorPos.y() >= 0 && cursorPos.y() < _usedLines;
+    const Character* style = inImage ? &_image[loc(cursorPos.x(),cursorPos.y())] : &defaultStyle;
 
     drawBackground(painter,rect,background,true);
     drawCursor(painter,rect,foreground,background,invertColors);
@@ -2251,41 +2292,11 @@ QRect TerminalDisplay::imageToWidget(const QRect& imageArea) const
 
 void TerminalDisplay::updateCursor()
 {
-  // Repaint the cell the cursor is DRAWN in: the RE_CURSOR cell of _image.
-  // Screen::getImage() marks it on the screen cursor row plus the number of
-  // history lines the window shows above the screen, while cursorPosition() is
-  // in screen coordinates. The two differ whenever the window is not at the
-  // bottom (scrolled back, or following output one line short of it). The blink
-  // then repainted a cell above the cursor and the block stayed solid; one line
-  // short, the dirty rect's 1px margin reached the cursor's top pixel row, which
-  // alone blinked. The screen cell is checked first (the usual case); when
-  // _image holds no cursor (hidden, or outside the window), the screen cell is
-  // repainted as before.
-  QPoint cell = cursorPosition();
-  if (_image)
-  {
-    const bool atScreenCell = cell.x() >= 0 && cell.x() < _usedColumns
-                              && cell.y() >= 0 && cell.y() < _usedLines
-                              && (_image[loc(cell.x(),cell.y())].rendition & RE_CURSOR);
-    if (!atScreenCell)
-    {
-      bool found = false;
-      for (int y = 0; y < _usedLines && !found; y++)
-      {
-        for (int x = 0; x < _usedColumns; x++)
-        {
-          if (_image[loc(x,y)].rendition & RE_CURSOR)
-          {
-            cell = QPoint(x, y);
-            found = true;
-            break;
-          }
-        }
-      }
-    }
-  }
-
-  QRect cursorRect = imageToWidget( QRect(cell,QSize(1,1)) );
+  // Repaint the cell the cursor is DRAWN in (see cursorCell()). Repainting its
+  // screen cell while the window was not at the bottom repainted a cell above
+  // the cursor and the block stayed solid; one line short, the dirty rect's 1px
+  // margin reached the cursor's top pixel row, which alone blinked.
+  QRect cursorRect = imageToWidget( QRect(cursorCell(),QSize(1,1)) );
   update(cursorRect);
 }
 
@@ -2355,8 +2366,20 @@ void TerminalDisplay::updateImageSize()
       setScreenWindowResizeFrozen(true);
 
   if (_screenWindow) {
-      if (!_screenWindowResizeFrozen)
+      if (!_screenWindowResizeFrozen) {
           _screenWindow->setWindowLines(_lines);
+      } else {
+          // A held resize keeps the window from growing past the rows the
+          // emulator still has, but never leaves it taller than the display:
+          // only the window's top rows are drawn, so its last rows (the
+          // prompt, an AI tool's input box) would be cut off while the window
+          // still counts as being at the bottom.
+          const Screen *screen = _screenWindow->screen();
+          const int heldLines = screen
+              ? qMax(_screenWindow->windowLines(), screen->getLines())
+              : _screenWindow->windowLines();
+          _screenWindow->setWindowLines(qMin(_lines, heldLines));
+      }
   }
 
   _resizing = (oldlin!=_lines) || (oldcol!=_columns);
@@ -4408,12 +4431,20 @@ void TerminalDisplay::inputMethodQuery(QInputMethodQueryEvent *event)
 {
     event->setValue(Qt::ImEnabled, true);
     event->setValue(Qt::ImHints, QVariant(Qt::ImhNoPredictiveText |  Qt::ImhNoAutoUppercase));
+    // QInputMethod::cursorRectangle(), where the platform places the candidate
+    // window, asks through this event. event() handles it here, so
+    // QQuickItem::event() never answers it from inputMethodQuery(query) and the
+    // rectangle stayed empty; answer the cursor rectangle here.
+    if (event->queries() & Qt::ImCursorRectangle)
+        event->setValue(Qt::ImCursorRectangle, inputMethodQuery(Qt::ImCursorRectangle));
     event->accept();
 }
 
 QVariant TerminalDisplay::inputMethodQuery( Qt::InputMethodQuery query ) const
 {
-    const QPoint cursorPos = _screenWindow ? _screenWindow->cursorPosition() : QPoint(0,0);
+    // The cell the cursor is drawn in, so the rectangle and the line read below
+    // are the cursor's also when the window is not at the bottom.
+    const QPoint cursorPos = cursorCell();
     switch ( query )
     {
         case Qt::ImCursorRectangle:
@@ -4430,6 +4461,10 @@ QVariant TerminalDisplay::inputMethodQuery( Qt::InputMethodQuery query ) const
             {
                 // return the text from the current line
                 QString lineText;
+                // The screen row cursorCell() falls back to is not sure to be
+                // a row of the image; read nothing then.
+                if (!_image || cursorPos.y() < 0 || cursorPos.y() >= _usedLines)
+                    return lineText;
                 QTextStream stream(&lineText);
                 PlainTextDecoder decoder;
                 decoder.begin(&stream);

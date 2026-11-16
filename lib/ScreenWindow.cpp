@@ -28,6 +28,20 @@
 
 using namespace Konsole;
 
+// The top line that puts the screen's last line on the window's last row.
+static int bottomTopLine(const Screen* screen, int windowLines)
+{
+    return qMax(0, screen->getHistLines() - (windowLines - screen->getLines()));
+}
+
+// Whether the cursor's line is at or below topLine. For the bottom top line
+// this is false only when the screen is taller than the window and the
+// cursor sits above the rows the window would show there.
+static bool cursorAtOrBelow(const Screen* screen, int topLine)
+{
+    return screen->getHistLines() + screen->getCursorY() >= topLine;
+}
+
 ScreenWindow::ScreenWindow(QObject* parent)
     : QObject(parent)
     , _screen(nullptr)
@@ -168,6 +182,21 @@ void ScreenWindow::setWindowLines(int lines)
         return;
     _windowLines = lines;
     _bufferNeedsUpdate = true;
+
+    // A window that follows output keeps the screen's last line in sight when
+    // its height changes, without waiting for more output. A shorter window
+    // moves down to the bottom, unless the screen is taller than the window
+    // and the cursor sits above those bottom rows (the same exception as in
+    // notifyOutputChanged()). A taller window moves back up, but not past the
+    // screen's first line: rows the emulator does not have yet show as blank
+    // space below instead of uncovering history above the prompt.
+    if (_trackOutput && _screen) {
+        const int targetLine = bottomTopLine(_screen, lines);
+        if (_currentLine < targetLine && cursorAtOrBelow(_screen, targetLine))
+            _currentLine = targetLine;
+        else if (_currentLine > targetLine)
+            _currentLine = qMax(targetLine, qMin(_currentLine, _screen->getHistLines()));
+    }
 }
 int ScreenWindow::windowLines() const
 {
@@ -284,16 +313,23 @@ void ScreenWindow::notifyOutputChanged()
     // if this window is currently tracking the bottom of the screen
     if ( _trackOutput )
     {
-        const int targetLine = qMax(0,_screen->getHistLines() - (windowLines()-_screen->getLines()));
+        const int targetLine = bottomTopLine(_screen, windowLines());
         if (viewportMovedByOutput)
             _scrollCount -= scrolledLines;
 
-        // Re-pin after real scrollback movement, and also after a clear/reset
-        // that leaves the old viewport below the new live screen. Do not move
-        // a fresh, non-scrolled session downward just because its bootstrap
-        // screen is taller than the first visible widget; that hides the first
-        // shell prompt behind blank rows.
-        if (viewportMovedByOutput || _currentLine > targetLine)
+        // Re-pin after real scrollback movement, after a clear/reset that
+        // leaves the old viewport below the new live screen, and whenever the
+        // cursor is on the rows the bottom view shows. Without that last case
+        // a window left above the bottom stays there: the bottom also moves
+        // down without any scroll when the window gets shorter or the screen
+        // gets rows at the bottom (a resize), and the last screen row (an AI
+        // tool's input box, the prompt) then stays hidden while the output
+        // redraws in place. Do not move a fresh, non-scrolled session downward
+        // just because its bootstrap screen is taller than the first visible
+        // widget while its first prompt is above those rows; that hides the
+        // prompt behind blank rows.
+        if (viewportMovedByOutput || _currentLine > targetLine
+            || cursorAtOrBelow(_screen, targetLine))
             _currentLine = targetLine;
     }
     else

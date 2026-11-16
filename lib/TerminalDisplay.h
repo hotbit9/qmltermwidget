@@ -1045,6 +1045,11 @@ private:
     // returns the position of the cursor in columns and lines
     QPoint cursorPosition() const;
 
+    // returns the cell of the image the cursor is drawn in; when the image
+    // holds no cursor (hidden, or outside the window) returns cursorPosition(),
+    // which may then lie outside the image: check before indexing _image
+    QPoint cursorCell() const;
+
     // redraws the cursor
     void updateCursor();
 
