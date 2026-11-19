@@ -26,6 +26,7 @@
 #include "ai_names.h"       // is_remote_login_program
 
 #include <string>
+#include <QRegularExpression>
 
 namespace Konsole
 {
@@ -381,6 +382,15 @@ static QString aaStableText(QString s)
     return s.simplified();
 }
 
+static bool &aaMcp()
+{
+    static bool on = true;
+    return on;
+}
+
+void setAutoAnswerMcp(bool on) { aaMcp() = on; }
+bool autoAnswerMcp() { return aaMcp(); }
+
 bool autoAnswerPromptOnScreen(const QString &screen)
 {
     PromptBlock block;
@@ -519,14 +529,15 @@ bool autoAnswerKeyHintRow(const QString &row)
 }
 
 bool autoAnswerCursorAtPrompt(const QVector<QString> &rows, int firstRow, int lastRow,
-                              int cursorRow, bool claudeBox)
+                              int cursorRow, bool remoteClaudeBox)
 {
     if (firstRow < 0 || cursorRow < 0)
         return false;
-    // Above the prompt: a Claude Code box's only. A Windows host's ConPTY parks
-    // the cursor anywhere above the box, so where it sits there says nothing.
+    // Above the prompt: a Claude Code box's in a remote login only. A Windows
+    // host's ConPTY parks the cursor anywhere above the box, so where it sits
+    // there says nothing.
     if (cursorRow < firstRow)
-        return claudeBox;
+        return remoteClaudeBox;
     if (cursorRow <= lastRow)
         return true;
     for (int i = lastRow + 1; i <= cursorRow && i < rows.size(); ++i)
@@ -541,6 +552,15 @@ bool autoAnswerCursorAtPrompt(const QVector<QString> &rows, int firstRow, int la
 // Max wrapped rows one option's label may span. Generous: option 2 embeds the
 // entire command being approved, which wraps arbitrarily on long one-liners.
 static constexpr int kMaxContinuationRows = 24;
+
+// The row Claude Code draws under the options when the box is too short for
+// its whole command: "↑ 10 more lines", at the options' own column. It ends the
+// option set as a blank row does, and the footer follows it.
+static bool isMoreLinesRow(const QString &nr)
+{
+    static const QRegularExpression re(QStringLiteral("^[↑↓] \\d+ more lines?$"));
+    return re.match(nr).hasMatch();
+}
 
 // How far below the question the option block may start. The dynamic-workflow
 // box puts ~15 rows of description in between; 40 leaves headroom without
@@ -726,6 +746,7 @@ static bool matchVariantAtRow(const QVector<QString> &rows, int qrow,
             if (cr.isEmpty()) break;
             if (parseOption(cr).ok) break;
             if (isFooterRow(cr)) break;
+            if (isMoreLinesRow(cr)) break;
             if (firstInkCol(rows.at(row)) <= optCol) return aaFail("continuation_indent");
             // Runaway guard only -- the REAL terminators are checked above (blank
             // row, next numbered option, footer). The old cap of 4 was tuned
@@ -831,6 +852,10 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
 
             if (matchVariantAtRow(rows, qrow, v, out, diag)) {
                 aaCapture(qrow, v);   // describe the box that actually matched
+                QString screen;
+                for (const QString &row : rows)
+                    screen += row + QLatin1Char('\n');
+                out.mcpTool = claude_mcp_tool_box(screen.toStdString(), static_cast<size_t>(qrow));
                 return out;           // out.matched == true
             }
         }
@@ -854,6 +879,18 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
         }
     }
     return out;   // matched == false
+}
+
+bool autoAnswerQuestionGone(const QVector<QString> &rows)
+{
+    if (rows.isEmpty()) return false;   // nothing was read: no evidence either way
+    // The same test detectAutoAnswerPrompt opens every candidate with.
+    for (const QString &row : rows) {
+        const QString nq = normRow(row);
+        for (const AAVariant &v : aaVariants())
+            if (asciiStartsWith(nq, v.questionPrefix)) return false;
+    }
+    return true;
 }
 
 } // namespace Konsole

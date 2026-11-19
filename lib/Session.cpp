@@ -61,6 +61,59 @@
 using namespace Konsole;
 using namespace Qt::Literals::StringLiterals;
 
+// zsh reads its startup files from ZDOTDIR. Pointed at the app's
+// shell-integration folder (Contents/Resources/shell-integration), zsh runs
+// that folder's .zshenv first, which puts the user's own ZDOTDIR back
+// (CRT_USER_ZDOTDIR, absent when they had none), and once their rc files
+// have run puts the folder's `open` first on the PATH, so a web page a
+// program opens can show in the app. BROWSER names the same `open` unless
+// the user set one. `inheritsAppEnv`: the shell also gets the app's own
+// environment (a local Pty does; a daemon session gets env alone).
+static void addShellIntegration(QStringList &env, const QString &exec, bool inheritsAppEnv)
+{
+    if (QFileInfo(exec).fileName() != QLatin1String("zsh"))
+        return;
+    const QString dir = QDir(QCoreApplication::applicationDirPath()
+                             + QLatin1String("/../Resources/shell-integration")).canonicalPath();
+    if (dir.isEmpty() || !QFileInfo(dir + QLatin1String("/zsh/.zshenv")).isFile())
+        return;
+    const QString zdotdir = dir + QLatin1String("/zsh");
+
+    // The value `name` would have in the shell, as the last entry of env
+    // naming it, else the app's own when the shell inherits it.
+    auto valueOf = [&](const char *name, QString *value) {
+        const QString prefix = QLatin1String(name) + QLatin1Char('=');
+        for (int i = env.size() - 1; i >= 0; --i) {
+            if (env.at(i).startsWith(prefix)) {
+                *value = env.at(i).mid(prefix.size());
+                return true;
+            }
+        }
+        if (inheritsAppEnv && qEnvironmentVariableIsSet(name)) {
+            *value = qEnvironmentVariable(name);
+            return true;
+        }
+        return false;
+    };
+
+    QString userZdotdir;
+    const bool hasZdotdir = valueOf("ZDOTDIR", &userZdotdir) && userZdotdir != zdotdir;
+    QString browser;
+    const bool hasBrowser = valueOf("BROWSER", &browser);
+    env.removeIf([](const QString &e) {
+        return e.startsWith(QLatin1String("ZDOTDIR=")) || e.startsWith(QLatin1String("CRT_USER_ZDOTDIR="));
+    });
+    env << QLatin1String("ZDOTDIR=") + zdotdir;
+    if (hasZdotdir)
+        env << QLatin1String("CRT_USER_ZDOTDIR=") + userZdotdir;
+    // Many programs split BROWSER at spaces, and the app's folder may have
+    // one ("CRT Plus.app"): then the bare name, which the PATH finds.
+    if (!hasBrowser) {
+        const QString shim = dir + QLatin1String("/bin/open");
+        env << QLatin1String("BROWSER=") + (shim.contains(QLatin1Char(' ')) ? QStringLiteral("open") : shim);
+    }
+}
+
 namespace {
 bool isInteractiveShellProcess(const QString &name)
 {
@@ -592,6 +645,31 @@ void Session::run()
      */
     QStringList env = _environment;
     env << backgroundColorHint;
+    // The local Pty a failed daemon session falls back to gets its own.
+    QStringList localEnv = env;
+    addShellIntegration(env, exec, !dynamic_cast<PersistentPty *>(_shellProcess));
+    addShellIntegration(localEnv, exec, true);
+
+    // Start the program at the size its view already has, rather than at the
+    // PTY's 24x80 fallback and a resize once the view's size comes through.
+    // Only a view that may set the size counts (see updateTerminalSize).
+    bool seededSize = false;
+    if (_shellProcess->windowSize().height() <= 0 || _shellProcess->windowSize().width() <= 0) {
+        int seedLines = -1;
+        int seedColumns = -1;
+        for (TerminalDisplay *view : std::as_const(_views)) {
+            if (!(view->isVisible() || view->backgroundSizeActive())
+                    || view->lines() < 2 || view->columns() < 2)
+                continue;
+            seedLines = (seedLines == -1) ? view->lines() : qMin(seedLines, view->lines());
+            seedColumns = (seedColumns == -1) ? view->columns() : qMin(seedColumns, view->columns());
+        }
+        if (seedLines > 0 && seedColumns > 0) {
+            _shellProcess->setWindowSize(seedLines, seedColumns);
+            seededSize = true;
+        }
+    }
+
     int result = _shellProcess->start(exec,
                                       arguments,
                                       env,
@@ -616,7 +694,7 @@ void Session::run()
         _shellProcess->setErase(_emulation->eraseChar());
 
         result = _shellProcess->start(exec, arguments,
-                                      env,
+                                      localEnv,
                                       workDir, windowId(), _addToUtmp);
     }
 
@@ -626,6 +704,10 @@ void Session::run()
     }
 
     _shellProcess->setWriteable(false);  // We are reachable via kwrited.
+    // The emulator still has its 40x80 start size: bring it to the seeded
+    // one, which the view may have reported before it was connected here.
+    if (seededSize)
+        _resizeTimer->start();
     emit started();
 }
 
@@ -835,8 +917,10 @@ void Session::updateTerminalSize()
     const int VIEW_COLUMNS_THRESHOLD = 2;
 
     // Select largest number of lines and columns that will fit in all visible views.
-    // Hidden views (e.g. background tabs) are skipped so they don't receive SIGWINCH
-    // while offscreen — they get resized when they become visible via itemChange().
+    // Hidden views are skipped so a transient size never reaches the PTY --
+    // except a background tab's, which has the shown tab's size
+    // (backgroundSizeActive), so a program started there sees the size it
+    // will be shown at.
     while ( viewIter.hasNext() ) {
         TerminalDisplay * view = viewIter.next();
         if (view->lines() >= VIEW_LINES_THRESHOLD &&
@@ -844,7 +928,7 @@ void Session::updateTerminalSize()
             fallbackLines = (fallbackLines == -1) ? view->lines() : qMin(fallbackLines, view->lines());
             fallbackColumns = (fallbackColumns == -1) ? view->columns() : qMin(fallbackColumns, view->columns());
         }
-        if ( view->isVisible() &&
+        if ( (view->isVisible() || view->backgroundSizeActive()) &&
                 view->lines() >= VIEW_LINES_THRESHOLD &&
                 view->columns() >= VIEW_COLUMNS_THRESHOLD ) {
             minLines = (minLines == -1) ? view->lines() : qMin( minLines , view->lines() );

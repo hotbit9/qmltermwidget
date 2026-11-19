@@ -198,11 +198,30 @@ public:
     /// Answer a paneArrangeRequested() with a PaneArrangeStatus. Returns false
     /// when nothing was sent (no connection, no CAP2_PANE_ARRANGE).
     bool sendPaneArrangeResponse(quint32 requestId, quint8 status);
+    /// Answer a tabActionRequested() with a TabActionStatus and its result: on
+    /// TAB_ACTION_OK what the action gives (TabAction in protocol.h), otherwise
+    /// {"error": why}, which says CRT Plus could not do it when the result has
+    /// no "error" text. A status the app may not give goes as
+    /// TAB_ACTION_FAILED, and a result over TAB_ACTION_MAX_RESULT bytes of JSON
+    /// as TAB_ACTION_FAILED {"error": "result too large"}. Returns false when
+    /// nothing was sent: no connection, no CAP2_TAB_ACTION, or no request of
+    /// that id waiting on this connection.
+    bool sendTabActionResponse(quint32 requestId, quint8 status, const QVariantMap &result);
     /// Answer a profileRequested() with a ProfileStatus and the text the AI
     /// tool reads, cut to PROFILE_TEXT_MAX bytes of UTF-8 between two
     /// characters. Returns false when nothing was sent (no connection, no
     /// CAP2_PROFILES).
     bool sendProfileResponse(quint32 requestId, quint8 status, const QString &text);
+    /// Answer a browserRequested() with a BrowserStatus and its result: on
+    /// BROWSER_OK what the action gives (BrowserAction in protocol.h),
+    /// otherwise {"error": why}, which says CRT Plus could not do it when the
+    /// result has no "error" text. A status past BROWSER_REFUSED goes as
+    /// BROWSER_FAILED, and a result over BROWSER_MAX_RESULT bytes of JSON as
+    /// BROWSER_FAILED {"error": "result too large"}. Returns false when nothing
+    /// was sent: no connection, no CAP2_BROWSER, or no request of that id
+    /// waiting on this connection -- answered already, never asked here, or
+    /// past the daemon's deadline for it.
+    bool sendBrowserResponse(quint32 requestId, quint8 status, const QVariantMap &result);
     /// Tell the daemon that a CLOSE_TAB or CLOSE_PANE it sent for `sessionId`
     /// was not carried out, and why (WINDOW_CONTROL_REFUSED_*): the AI tool
     /// that asked hears it at once. Returns false when nothing was sent (no
@@ -240,12 +259,21 @@ public:
     bool sendPaneAiSession(const QByteArray &payload);
     bool sendPaneAiAsk(const QByteArray &payload);
     bool sendClosedTabs(const QByteArray &payload);
+    /// The MSG_BROWSER_PANES list and the MSG_WEB_SETTINGS, each a whole
+    /// payload, sent as sendClosedTabs() sends its list: only to a daemon that
+    /// granted CAP2_REMOTE_BROWSER, and only when it differs from the last one
+    /// sent on this connection. Returns false when nothing was sent: no
+    /// connection, the bit not granted, a payload shorter than a count or than
+    /// WEB_SETTINGS_MIN, or the payload last sent.
+    bool sendBrowserPanes(const QByteArray &payload);
+    bool sendWebSettings(const QByteArray &payload);
     /// Answer a paneAiResumeRequested(), paneAiAnswerRequested(),
-    /// closedTabReopenRequested() or closedTabDeleteRequested() with a
-    /// RemoteActionStatus; one the protocol does not have goes as
-    /// REMOTE_ACTION_UNKNOWN. Sent only for a request that came on this
-    /// connection and has no answer yet: after a reconnect the same number can
-    /// name another request. Returns false when nothing was sent.
+    /// closedTabReopenRequested(), closedTabDeleteRequested() or
+    /// remoteBrowserRequested() with a RemoteActionStatus; one the protocol
+    /// does not have goes as REMOTE_ACTION_UNKNOWN. Sent only for a request
+    /// that came on this connection and has no answer yet: after a reconnect
+    /// the same number can name another request. Returns false when nothing
+    /// was sent.
     bool sendRemoteActionResp(quint32 requestId, quint8 status);
 
     /// Ask the daemon to drop every note record no live session or window can
@@ -398,6 +426,14 @@ signals:
     /// good (MSG_CLOSED_TAB_DELETE, CAP2_CLOSED_TAB_DELETE only). Checked and
     /// answered as paneAiResumeRequested().
     void closedTabDeleteRequested(quint32 requestId, const QString &closedId);
+    /// A remote client asked to open, navigate or close a browser pane
+    /// (MSG_REMOTE_BROWSER_REQ, CAP2_REMOTE_BROWSER only). `action` is a
+    /// RemoteBrowserAction; `sessionId` is a lowercase uuid for
+    /// REMOTE_BROWSER_OPEN and "" otherwise, `browserId` the other way round;
+    /// `url` is a remote_browser_url_ok() address, or "" for an OPEN without
+    /// one and for a CLOSE. Checked and answered as paneAiResumeRequested().
+    void remoteBrowserRequested(quint32 requestId, quint8 action, const QString &sessionId,
+                                const QString &browserId, const QString &url);
     /// A client asked for this session's tab to sit at `tabIndex` within
     /// `windowId`. Separate from sessionMetaReceived so the rename path keeps
     /// its existing signature and cannot be disturbed by layout traffic.
@@ -444,6 +480,19 @@ signals:
     void paneArrangeRequested(quint32 requestId, quint8 op, const QString &paneSessionId,
                               const QString &otherSessionId, const QString &expectedTabId, quint8 percent,
                               quint8 axis);
+    /// An AI tool asked for an action on a tab or a pane (MSG_TAB_ACTION_REQ,
+    /// CAP2_TAB_ACTION only). `requester`: the session of the tab the tool runs
+    /// in, as the daemon found it, empty for a tool in no tab. `target`: the
+    /// pane acted on; `tabId`: its tab as the tab list shows it. `facts`: the
+    /// daemon's TAB_ACTION_FACT_* bits, whose the target is; `paneIds`: every
+    /// pane of that tab the daemon judged them on. `action`: the wire's
+    /// TabAction byte, unchecked. `timeoutMs`: how long the app may take.
+    /// `args`: the request's JSON object. A request whose fields do not hold
+    /// is answered TAB_ACTION_REFUSED before it gets here. Every request must
+    /// be answered with sendTabActionResponse().
+    void tabActionRequested(quint32 requestId, const QString &requester, const QString &target,
+                            const QString &tabId, int facts, const QStringList &paneIds, int action, int timeoutMs,
+                            const QVariantMap &args);
     /// A helper asked about profiles or how panes look (MSG_PROFILE_REQ,
     /// CAP2_PROFILES only). `op` and `scope` are the wire's PROFILE_OP_* and
     /// PROFILE_SCOPE_* bytes, unchecked. `tabId` and `paneId` are the target as
@@ -454,6 +503,16 @@ signals:
     void profileRequested(quint32 requestId, quint8 op, quint8 scope, const QString &tabId,
                           const QString &paneId, const QStringList &paneIds, const QByteArray &name,
                           const QByteArray &other, const QByteArray &settings);
+    /// An AI tool asked for an action in a browser pane (MSG_BROWSER_REQ,
+    /// CAP2_BROWSER only). `requester`: the session of the tab the tool runs
+    /// in, as the daemon found it. `browserId`: the browser pane the tool
+    /// named, empty for the NULs that mean the one meant. `action`: the wire's
+    /// BrowserAction byte, unchecked. `timeoutMs`: how long the app may take,
+    /// 1 to BROWSER_MAX_TIMEOUT_MS. `args`: the request's JSON object. A
+    /// request whose fields do not hold is answered BROWSER_REFUSED before it
+    /// gets here. Every request must be answered with sendBrowserResponse().
+    void browserRequested(quint32 requestId, const QString &requester, const QString &browserId, int action,
+                          int timeoutMs, const QVariantMap &args);
     /// A helper asked to read a session's screen, with `historyLines` lines of
     /// scrollback above it. Routed to the KSession showing that session, which
     /// answers with sendTabReadResponse(). Only emitted for a session this client
@@ -562,20 +621,32 @@ private:
     QSet<QByteArray> _handedOverTabs;
     void _forgetTabHandovers();
 
+    // The MSG_TAB_ACTION_REQs that came on this connection and have no answer
+    // yet, kept as _browserRequests keeps browser actions.
+    QHash<quint32, QDeadlineTimer> _tabActionRequests;
+    void _rememberTabActionRequest(quint32 requestId, quint32 timeoutMs);
     // What this connection last sent of what remote clients are shown: each
-    // pane's MSG_PANE_AI_SESSION and MSG_PANE_AI_ASK by its session id, and the
-    // MSG_CLOSED_TABS list. And the remote requests that came on it and have no
-    // answer yet, each kept until a newer one comes after TAB_OPEN_TIMEOUT_MS
-    // from its own, by when the daemon has stopped waiting for it. All
-    // forgotten with the connection.
+    // pane's MSG_PANE_AI_SESSION and MSG_PANE_AI_ASK by its session id, the
+    // MSG_CLOSED_TABS and MSG_BROWSER_PANES lists and the MSG_WEB_SETTINGS.
+    // And the remote requests that came on it and have no answer yet, each
+    // kept until a newer one comes after TAB_OPEN_TIMEOUT_MS from its own, by
+    // when the daemon has stopped waiting for it. All forgotten with the
+    // connection.
     QHash<QByteArray, QByteArray> _aiSessionsSent;
     QHash<QByteArray, QByteArray> _aiAsksSent;
     QByteArray _closedTabsSent;
+    QByteArray _browserPanesSent;
+    QByteArray _webSettingsSent;
     QHash<quint32, QDeadlineTimer> _remoteActions;
+    // The MSG_BROWSER_REQs that came on this connection and have no answer
+    // yet, each kept until a newer one comes after the daemon has stopped
+    // waiting for it; forgotten with the connection.
+    QHash<quint32, QDeadlineTimer> _browserRequests;
     void _forgetAppState();
     bool _publishOnce(QHash<QByteArray, QByteArray> &sent, uint32_t cap2, uint8_t type,
                       const QByteArray &payload);
     void _rememberRemoteAction(quint32 requestId);
+    void _rememberBrowserRequest(quint32 requestId, quint32 timeoutMs);
 
     // See setHeldNoteSources(): the sources, and the MSG_SESSION_NOTE payloads
     // held for them, with each one's source.

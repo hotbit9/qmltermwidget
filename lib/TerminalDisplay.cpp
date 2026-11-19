@@ -4947,7 +4947,7 @@ bool AutoScrollHandler::eventFilter(QObject* watched,QEvent* event)
 
 void TerminalDisplay::emitCurrentSizeIfActive()
 {
-    if (!_sessionSizeActive)
+    if (!_sessionSizeActive && !_backgroundSizeActive)
         return;
 
     _lastEmittedHeight = _contentHeight;
@@ -4990,6 +4990,19 @@ void TerminalDisplay::setSessionSizeActive(bool active)
         emitCurrentSizeIfActive();
         scheduleVisibleRepaint();
     }
+}
+
+void TerminalDisplay::setBackgroundSizeActive(bool active)
+{
+    if (_backgroundSizeActive == active)
+        return;
+
+    _backgroundSizeActive = active;
+    emit backgroundSizeActiveChanged();
+
+    // Hidden, so nothing to repaint: only the session's size follows.
+    if (_backgroundSizeActive && _screenWindow)
+        emitCurrentSizeIfActive();
 }
 
 void TerminalDisplay::geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry)

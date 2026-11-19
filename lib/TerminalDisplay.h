@@ -116,6 +116,7 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(QSize terminalSize        READ getTerminalSize                      NOTIFY changedContentSizeSignal)
    Q_PROPERTY(int lineSpacing           READ lineSpacing     WRITE setLineSpacing NOTIFY lineSpacingChanged      )
    Q_PROPERTY(bool sessionSizeActive    READ sessionSizeActive WRITE setSessionSizeActive NOTIFY sessionSizeActiveChanged)
+   Q_PROPERTY(bool backgroundSizeActive READ backgroundSizeActive WRITE setBackgroundSizeActive NOTIFY backgroundSizeActiveChanged)
    Q_PROPERTY(bool terminalUsesMouse    READ getUsesMouse                         NOTIFY usesMouseChanged        )
    Q_PROPERTY(int lines                 READ lines                                NOTIFY changedContentSizeSignal)
    Q_PROPERTY(int columns               READ columns                              NOTIFY changedContentSizeSignal)
@@ -149,6 +150,11 @@ public:
     /** Constructs a new terminal display widget with the specified parent. */
     TerminalDisplay(QQuickItem *parent=0);
     virtual ~TerminalDisplay();
+
+    /** True while this view, hidden in a tab that is not shown but sized like
+     *  the shown one, sets its session's size (Session::updateTerminalSize). */
+    bool backgroundSizeActive() const { return _backgroundSizeActive; }
+    void setBackgroundSizeActive(bool active);
 
     /** Returns the terminal color palette used by the display. */
     const ColorEntry* colorTable() const;
@@ -794,6 +800,7 @@ signals:
     void keyboardCursorShapeChanged();
     void cursorCharacterChanged();
     void sessionSizeActiveChanged();
+    void backgroundSizeActiveChanged();
 
 protected:
     bool event( QEvent * ) override;
@@ -1114,6 +1121,10 @@ private:
     int _lastEmittedHeight = 0;  // Track last emitted size to suppress
     int _lastEmittedWidth = 0;   // redundant SIGWINCH on tab switch
     bool _sessionSizeActive = true;
+    // Hidden, in a tab that is not shown, and given the size the shown tab
+    // has: it sets the session's size as if it were shown, so a program
+    // started in a background tab sees the size it will be shown at.
+    bool _backgroundSizeActive = false;
     bool _visibleRepaintPending = false;
     bool _screenWindowResizeFrozen = false;
     Character* _image; // [lines][columns]

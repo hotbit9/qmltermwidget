@@ -165,15 +165,16 @@ AutoAnswerPromptMatch matchAutoAnswerPrompt(const QString &screen,
                                             const QVector<AutoAnswerPhrase> &phrases,
                                             const QSet<QString> &armed);
 
-/// In a remote-login tab, whether a prompt found on rows firstRow..lastRow of
-/// `rows` is the one waiting for input: the cursor (`cursorRow`, a row of `rows`)
-/// is on those rows, or below them with every row after lastRow down to its own
-/// blank. A prompt printed earlier with the far end's shell line under it is old
-/// output, and an answer would go to the shell. Anywhere above them for a
-/// Claude Code box (`claudeBox`), whose far end may park the cursor there.
-/// An unknown cursor (-1) is not at the prompt.
+/// Whether a prompt found on rows firstRow..lastRow of `rows` is the one waiting
+/// for input: the cursor (`cursorRow`, a row of `rows`) is on those rows, or
+/// below them with every row after lastRow down to its own blank. A prompt an AI
+/// reproduces in its reply has the AI's input box under it, and one printed
+/// earlier in a remote login the far end's shell line: an answer would go there.
+/// Anywhere above them for a Claude Code box in a remote login
+/// (`remoteClaudeBox`), whose far end may park the cursor there. An unknown
+/// cursor (-1) is not at the prompt.
 bool autoAnswerCursorAtPrompt(const QVector<QString> &rows, int firstRow, int lastRow,
-                              int cursorRow, bool claudeBox);
+                              int cursorRow, bool remoteClaudeBox);
 
 /// Whether `row` is a row of key hints read as a remote login's prompts are: it
 /// starts, past a box border and indent, with a key ("Esc to cancel", "enter
@@ -194,7 +195,14 @@ struct AutoAnswerMatch {
     int     questionRow = -1;
     int     lastRow     = -1;       // last consumed row (footer, or last option)
     int     footerRow   = -1;       // the footer's row, -1 when none was drawn (WebFetch)
+    bool    mcpTool     = false;    // the box is for an MCP tool, its "(MCP)" row in view (claude_mcp_tool_box)
 };
+
+/// Whether Claude Code's boxes for MCP tools are answered: Settings > AI, on as
+/// shipped. Process-global like the phrase list (setAutoAnswerPhrases); with it
+/// off KSession leaves a box whose AutoAnswerMatch::mcpTool is set to the person.
+void setAutoAnswerMcp(bool on);
+bool autoAnswerMcp();
 
 // Optional diagnostic capture of WHY a scan matched or failed.
 // Populated only when a non-null pointer is passed to detectAutoAnswerPrompt().
@@ -223,6 +231,17 @@ struct AutoAnswerDiag {
 // visible higher on the screen. Side-effect free.
 AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
                                        AutoAnswerDiag *diag = nullptr);
+
+// Whether `rows` holds a screen and none of its rows starts with a question
+// detectAutoAnswerPrompt knows: the box last answered has left the screen, if
+// only for one redraw. Claude Code takes the "1" and can draw the next box tens
+// of milliseconds later, and when the same tool asks again (two background
+// agents or two parallel calls of one MCP tool) that box's rows can be the
+// answered one's cell for cell, so a scan, which waits for output to settle,
+// cannot tell the two apart. KSession looks at every block of output for this
+// while a "1" for Claude Code in the tab holds its one-shot latch, and lets the
+// latch go. Side-effect free.
+bool autoAnswerQuestionGone(const QVector<QString> &rows);
 
 } // namespace Konsole
 

@@ -690,6 +690,11 @@ private:
     QMetaObject::Connection m_autoAnswerConn;   // emulation outputChanged -> debounce
     quint32 m_aaLatchHash = 0;                  // per-box one-shot latch key (gates injection)
     bool m_aaLatchActive = false;
+    /// Whether the latch above was set by a "1" for Claude Code running in this
+    /// tab, not over a remote login. Only such a latch is also let go between
+    /// scans, by m_autoAnswerBlockConn. Read only while m_aaLatchActive is set.
+    bool m_aaLatchLocal = false;
+    QMetaObject::Connection m_autoAnswerBlockConn;  // session receivedData -> latch release
     /// The prompt path's one-shot latch: the option lines of the prompt last
     /// answered, as read. Empty while no prompt has been answered.
     QString m_aaLatchSignature;

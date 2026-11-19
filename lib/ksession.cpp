@@ -1783,6 +1783,30 @@ void KSession::setAutoAnswerEnabled(bool enabled)
                 }
             });
         }
+        // Claude Code can show two boxes in a row whose rows are the same cell
+        // for cell -- one MCP tool asked for twice, by two background agents or
+        // by two parallel calls -- and the screen between them can last tens of
+        // milliseconds, far short of the 400 ms of quiet a scan waits for, so
+        // no scan sees it and the second box reads as the one already answered.
+        // While a "1" for Claude Code in this tab holds the latch, every block
+        // of output is looked at as it reaches the screen (receivedData follows
+        // the block into the emulator), and the latch goes once no known
+        // question is left on screen. Nothing is answered here: the next scan
+        // decides as always.
+        if (m_session && !m_autoAnswerBlockConn) {
+            m_autoAnswerBlockConn = connect(m_session, &Konsole::Session::receivedData,
+                                            this, [this]() {
+                if (!m_aaLatchActive || !m_aaLatchLocal || !m_session->emulation())
+                    return;
+                QVector<QString> rows;
+                int curRow = -1, curCol = -1;
+                m_session->emulation()->currentScreenSnapshot(rows, curRow, curCol);
+                if (Konsole::autoAnswerQuestionGone(rows)) {
+                    m_aaLatchActive = false;
+                    m_aaLatchHash = 0;
+                }
+            });
+        }
         // A prompt already waiting on a quiet screen gets no output to start a
         // scan, so look once now.
         m_aaFgRetries = 0;
@@ -1791,6 +1815,10 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         if (m_autoAnswerConn) {
             disconnect(m_autoAnswerConn);
             m_autoAnswerConn = QMetaObject::Connection();
+        }
+        if (m_autoAnswerBlockConn) {
+            disconnect(m_autoAnswerBlockConn);
+            m_autoAnswerBlockConn = QMetaObject::Connection();
         }
         if (m_autoAnswerDebounce)
             m_autoAnswerDebounce->stop();
@@ -1993,10 +2021,15 @@ void KSession::runAutoAnswerScan()
         return;
     }
 
-    // In a remote login the box may be old output with the far end's shell line
-    // under it: the cursor has to be on the box, below it past blank rows only,
-    // or above it on Claude Code's own transcript.
-    if (remote && !Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, true)) {
+    // The box has to be the one waiting for input, not rows that read as one: a
+    // box an AI reproduces in its reply, or in a remote login old output with
+    // the far end's shell line under it. While its box waits, Claude Code parks
+    // the cursor on the pointed option's row (read on every scan of 2.1.326's
+    // Bash, MCP, edit and create boxes); under a reply sits its input box, with
+    // the cursor in it. So the cursor has to be on the box or below it past
+    // blank rows only -- in a remote login also anywhere above it, where a
+    // Windows host's ConPTY may park it. A cursor not known is not at the box.
+    if (!Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, remote)) {
         decline(QStringLiteral("cursor|") + QString::number(m.regionHash),
                 QStringLiteral("DECLINE reason=cursor_not_at_prompt variant=") + m.variantId
                     + QStringLiteral(" boxRows=") + QString::number(m.questionRow) + QLatin1Char('-')
@@ -2018,9 +2051,20 @@ void KSession::runAutoAnswerScan()
         return;
     }
 
+    // An MCP tool's box, with its switch in Settings > AI off. Known only while
+    // the row naming the tool is in view; a box whose row has scrolled off goes
+    // by the rules above, as any other box does.
+    if (m.mcpTool && !Konsole::autoAnswerMcp()) {
+        decline(QStringLiteral("mcp|") + QString::number(m.regionHash),
+                QStringLiteral("DECLINE reason=mcp_off variant=") + m.variantId);
+        return;
+    }
+
     // One-shot latch per box: fire on the TRANSITION to this matched box, then
     // stay silent until it leaves the screen (the !m.matched path above clears
-    // the latch) or a genuinely different box appears (-> different regionHash).
+    // the latch; for Claude Code in this tab, so does the first block of output
+    // that leaves no known question on screen -- see setAutoAnswerEnabled) or a
+    // genuinely different box appears (-> different regionHash).
     if (m_aaLatchActive && m_aaLatchHash == m.regionHash) {
         decline(QStringLiteral("latch|") + QString::number(m.regionHash),
                 QStringLiteral("DECLINE reason=latched_same_hash variant=") + m.variantId
@@ -2039,15 +2083,17 @@ void KSession::runAutoAnswerScan()
 
     m_aaLatchActive = true;
     m_aaLatchHash = m.regionHash;
+    m_aaLatchLocal = !remote;
 
     // ---- INJECT the answer ------------------------------------------------
     // Every safety condition has ALREADY been enforced above, so reaching here
     // means ALL of: the session is enabled (top-of-function guard); a full
-    // Claude box is live and bottom-anchored (m.matched + misfire guard); the
-    // pointer rests on option 1 whose label is the bare once-only "Yes" with NO
-    // persistent-grant token (detector rules 4/5/5b); and this exact box has not
-    // been answered yet (one-shot latch just claimed). Injection only rides that
-    // result — it adds no new decision.
+    // Claude box is live and bottom-anchored (m.matched + misfire guard), with
+    // the cursor at it (the cursor check); the pointer rests on option 1 whose
+    // label is the bare once-only "Yes" with NO persistent-grant token
+    // (detector rules 4/5/5b); and this exact box has not been answered yet
+    // (one-shot latch just claimed). Injection only rides that result — it
+    // adds no new decision.
     //
     // Send the single byte "1" (0x31, NO carriage return) down THIS session's
     // own PTY via the SAME path a user keystroke takes: KSession::sendText ->

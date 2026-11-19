@@ -27,6 +27,8 @@
 #include <QStandardPaths>
 #include <QDateTime>
 #include <QDebug>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QSet>
 #include <QVariantMap>
 
@@ -37,9 +39,10 @@
 namespace Konsole {
 
 // What the app offers in TLV_CAPS2. Not CAP2_TAB_TARGET: that is a helper's.
-static constexpr uint32_t kAppCapabilities2 =
+static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
-    CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE;
+    CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
+    CAP2_BROWSER | CAP2_REMOTE_BROWSER;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B blen][build][TLV items]
@@ -1257,6 +1260,39 @@ bool DaemonClient::sendProfileResponse(quint32 requestId, quint8 status, const Q
     return true;
 }
 
+bool DaemonClient::sendBrowserResponse(quint32 requestId, quint8 status, const QVariantMap &result)
+{
+    // One answer per request, and only to one that came on this connection
+    // and that the daemon still waits for: it takes nothing else.
+    if (!isConnected() || !(_capabilities2 & CAP2_BROWSER)) return false;
+    const auto pending = _browserRequests.constFind(requestId);
+    if (pending == _browserRequests.cend()) return false;
+    const bool late = pending->hasExpired();
+    _browserRequests.erase(pending);
+    if (late) return false;
+    // A status this side does not know is no answer the helper can read.
+    if (status > BROWSER_REFUSED) status = BROWSER_FAILED;
+    QJsonObject object = QJsonObject::fromVariantMap(result);
+    // An error status says why, always: the helper shows it to the AI tool.
+    if (status != BROWSER_OK && !object.value(QStringLiteral("error")).isString())
+        object.insert(QStringLiteral("error"), QStringLiteral("CRT Plus could not do that"));
+    QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    if (json.size() > qsizetype(BROWSER_MAX_RESULT)) {
+        status = BROWSER_FAILED;
+        json = QByteArrayLiteral("{\"error\":\"result too large\"}");
+    }
+    // [4B request_id][1B status][4B result_len][result]
+    QByteArray payload(4 + 1 + 4, '\0');
+    uint8_t *head = reinterpret_cast<uint8_t *>(payload.data());
+    write_u32_le(head, requestId);
+    head[4] = status;
+    write_u32_le(head + 5, static_cast<uint32_t>(json.size()));
+    payload += json;
+    _sendRawMessage(MSG_BROWSER_RESP, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
 bool DaemonClient::sendWindowControlRefused(quint8 action, const QString &sessionId, quint8 reason)
 {
     if (!isConnected()) return false;
@@ -1360,6 +1396,27 @@ bool DaemonClient::sendClosedTabs(const QByteArray &payload)
     return true;
 }
 
+bool DaemonClient::sendBrowserPanes(const QByteArray &payload)
+{
+    if (!isConnected() || !(_capabilities2 & CAP2_REMOTE_BROWSER)) return false;
+    // [2B count] then the entries: the item is the whole list, as above.
+    if (payload.size() < 2 || payload == _browserPanesSent) return false;
+    _browserPanesSent = payload;
+    _sendRawMessage(MSG_BROWSER_PANES, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
+bool DaemonClient::sendWebSettings(const QByteArray &payload)
+{
+    if (!isConnected() || !(_capabilities2 & CAP2_REMOTE_BROWSER)) return false;
+    if (payload.size() < static_cast<int>(WEB_SETTINGS_MIN) || payload == _webSettingsSent) return false;
+    _webSettingsSent = payload;
+    _sendRawMessage(MSG_WEB_SETTINGS, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
 bool DaemonClient::sendRemoteActionResp(quint32 requestId, quint8 status)
 {
     // No bit of its own: a request that came on this connection is what says
@@ -1370,6 +1427,50 @@ bool DaemonClient::sendRemoteActionResp(quint32 requestId, quint8 status)
     write_u32_le(payload, requestId);
     payload[4] = status <= REMOTE_ACTION_UNKNOWN ? status : static_cast<uint8_t>(REMOTE_ACTION_UNKNOWN);
     _sendRawMessage(MSG_REMOTE_ACTION_RESP, payload, sizeof(payload));
+    return true;
+}
+
+void DaemonClient::_rememberTabActionRequest(quint32 requestId, quint32 timeoutMs)
+{
+    // As _rememberBrowserRequest: the daemon takes no answer after timeout_ms +
+    // TAB_ACTION_TIMEOUT_MARGIN_MS.
+    _tabActionRequests.removeIf([](const QHash<quint32, QDeadlineTimer>::iterator it) {
+        return it.value().hasExpired();
+    });
+    _tabActionRequests.insert(requestId, QDeadlineTimer(qint64(timeoutMs) + TAB_ACTION_TIMEOUT_MARGIN_MS));
+}
+
+bool DaemonClient::sendTabActionResponse(quint32 requestId, quint8 status, const QVariantMap &result)
+{
+    // One answer per request, and only to one that came on this connection and
+    // that the daemon still waits for.
+    if (!isConnected() || !(_capabilities2 & CAP2_TAB_ACTION)) return false;
+    const auto pending = _tabActionRequests.constFind(requestId);
+    if (pending == _tabActionRequests.cend()) return false;
+    const bool late = pending->hasExpired();
+    _tabActionRequests.erase(pending);
+    if (late) return false;
+    // The daemon's own words, and a status this side does not know, are no
+    // answer the helper can read.
+    if (status == TAB_ACTION_NO_APP || status == TAB_ACTION_UNKNOWN || status > TAB_ACTION_REFUSED)
+        status = TAB_ACTION_FAILED;
+    QJsonObject object = QJsonObject::fromVariantMap(result);
+    if (status != TAB_ACTION_OK && !object.value(QStringLiteral("error")).isString())
+        object.insert(QStringLiteral("error"), QStringLiteral("CRT Plus could not do that"));
+    QByteArray json = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    if (json.size() > qsizetype(TAB_ACTION_MAX_RESULT)) {
+        status = TAB_ACTION_FAILED;
+        json = QByteArrayLiteral("{\"error\":\"result too large\"}");
+    }
+    // [4B request_id][1B status][4B result_len][result]
+    QByteArray payload(4 + 1 + 4, '\0');
+    uint8_t *head = reinterpret_cast<uint8_t *>(payload.data());
+    write_u32_le(head, requestId);
+    head[4] = status;
+    write_u32_le(head + 5, static_cast<uint32_t>(json.size()));
+    payload += json;
+    _sendRawMessage(MSG_TAB_ACTION_RESP, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
     return true;
 }
 
@@ -1384,12 +1485,27 @@ void DaemonClient::_rememberRemoteAction(quint32 requestId)
     _remoteActions.insert(requestId, QDeadlineTimer(TAB_OPEN_TIMEOUT_MS));
 }
 
+void DaemonClient::_rememberBrowserRequest(quint32 requestId, quint32 timeoutMs)
+{
+    // The daemon answers BROWSER_TIMEOUT for one it has waited timeout_ms +
+    // BROWSER_TIMEOUT_MARGIN_MS for and takes no answer after that, as for a
+    // remote action above.
+    _browserRequests.removeIf([](const QHash<quint32, QDeadlineTimer>::iterator it) {
+        return it.value().hasExpired();
+    });
+    _browserRequests.insert(requestId, QDeadlineTimer(qint64(timeoutMs) + BROWSER_TIMEOUT_MARGIN_MS));
+}
+
 void DaemonClient::_forgetAppState()
 {
+    _tabActionRequests.clear();
     _aiSessionsSent.clear();
     _aiAsksSent.clear();
     _closedTabsSent.clear();
+    _browserPanesSent.clear();
+    _webSettingsSent.clear();
     _remoteActions.clear();
+    _browserRequests.clear();
 }
 
 void DaemonClient::sendTabRules(const QByteArray &payload)
@@ -2443,6 +2559,38 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         break;
     }
 
+    case MSG_REMOTE_BROWSER_REQ: {
+        // [4B request_id][1B action][36B session_id][36B browser_id][2B len][url],
+        // exactly REMOTE_BROWSER_REQ_FIXED + len bytes; granted, checked and
+        // dropped as the ones above. Each id and the url as the action takes
+        // them: an id it does not take is NULs, a url it does not take empty.
+        if (!(_capabilities2 & CAP2_REMOTE_BROWSER)) break;
+        if (len < REMOTE_BROWSER_REQ_FIXED
+            || len != REMOTE_BROWSER_REQ_FIXED + read_u16_le(payload + REMOTE_BROWSER_REQ_FIXED - 2)) {
+            qWarning() << "DaemonClient: REMOTE_BROWSER_REQ payload has invalid size";
+            break;
+        }
+        const quint32 requestId = read_u32_le(payload);
+        const quint8 action = payload[4];
+        const QString sessionId = checkedTabAt(payload + 5);
+        const QString browserId = checkedTabAt(payload + 5 + SESSION_ID_LEN);
+        const uint8_t *url = payload + REMOTE_BROWSER_REQ_FIXED;
+        const uint32_t urlLen = len - REMOTE_BROWSER_REQ_FIXED;
+        const bool open = action == REMOTE_BROWSER_OPEN;
+        const bool idsOk = open ? isLowercaseUuid(sessionId) && browserId.isEmpty()
+                                : sessionId.isEmpty() && isLowercaseUuid(browserId);
+        const bool urlOk = action == REMOTE_BROWSER_CLOSE ? urlLen == 0
+                         : urlLen == 0 ? open : remote_browser_url_ok(url, urlLen);
+        if (requestId == 0 || action < REMOTE_BROWSER_OPEN || action > REMOTE_BROWSER_CLOSE || !idsOk || !urlOk) {
+            qWarning() << "DaemonClient: REMOTE_BROWSER_REQ request is malformed";
+            break;
+        }
+        _rememberRemoteAction(requestId);
+        emit remoteBrowserRequested(requestId, action, sessionId, browserId,
+                                    QString::fromLatin1(reinterpret_cast<const char *>(url), static_cast<int>(urlLen)));
+        break;
+    }
+
     case MSG_PROFILE_SELECT: {
         // [36B session_id][4B list_version][2B profile_index]
         if (len < SESSION_ID_LEN + 4 + 2) {
@@ -2632,6 +2780,78 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         break;
     }
 
+    case MSG_TAB_ACTION_REQ: {
+        // [4B request_id][36B requester][36B target][36B tab_id][1B facts][1B action]
+        // [4B timeout_ms][2B count][count x 36B pane][4B args_len][args]
+        // Only a daemon that granted CAP2_TAB_ACTION forwards one. One whose
+        // lengths do not add up is dropped, as nothing in it can be trusted to
+        // answer; one whose fields do not hold is answered TAB_ACTION_REFUSED
+        // rather than left to time out. The action is passed on unchecked: QML
+        // refuses one it does not know.
+        if (!(_capabilities2 & CAP2_TAB_ACTION)) break;
+        constexpr uint32_t kFacts = 4 + 3 * SESSION_ID_LEN, kCount = kFacts + 1 + 1 + 4;
+        if (len < kCount + 2) {
+            qWarning() << "DaemonClient: TAB_ACTION_REQ payload has invalid size";
+            break;
+        }
+        const uint32_t count = read_u16_le(payload + kCount);
+        const uint32_t argsAt = kCount + 2 + count * SESSION_ID_LEN + 4;
+        if (len < argsAt || len - argsAt != read_u32_le(payload + argsAt - 4)) {
+            qWarning() << "DaemonClient: TAB_ACTION_REQ payload has invalid size";
+            break;
+        }
+        const quint32 requestId = read_u32_le(payload);
+        if (requestId == 0) {
+            qWarning() << "DaemonClient: TAB_ACTION_REQ request is malformed";
+            break;
+        }
+        const auto idAt = [&](uint32_t at) {
+            return QString::fromLatin1(reinterpret_cast<const char *>(payload + at), static_cast<int>(SESSION_ID_LEN));
+        };
+        const QString requester = checkedTabAt(payload + 4);
+        const QString target = idAt(4 + SESSION_ID_LEN);
+        const QString tabId = idAt(4 + 2 * SESSION_ID_LEN);
+        const quint8 facts = payload[kFacts];
+        const quint8 action = payload[kFacts + 1];
+        const uint32_t timeoutMs = read_u32_le(payload + kFacts + 2);
+        QStringList paneIds;
+        bool panesOk = true;
+        for (uint32_t i = 0; i < count; ++i) {
+            paneIds.append(idAt(kCount + 2 + i * SESSION_ID_LEN));
+            panesOk = panesOk && isLowercaseUuid(paneIds.last());
+        }
+        const uint32_t argsLen = len - argsAt;
+        _rememberTabActionRequest(requestId, std::min(timeoutMs, TAB_ACTION_MAX_TIMEOUT_MS));
+        QString error;
+        QVariantMap args;
+        if (!requester.isEmpty() && !isLowercaseUuid(requester)) {
+            error = QStringLiteral("the request names no session it came from");
+        } else if (!isLowercaseUuid(target) || !isLowercaseUuid(tabId) || !panesOk) {
+            error = QStringLiteral("the request names no pane and tab");
+        } else if (timeoutMs < 1 || timeoutMs > TAB_ACTION_MAX_TIMEOUT_MS) {
+            error = QStringLiteral("timeout_ms is not 1 to %1").arg(TAB_ACTION_MAX_TIMEOUT_MS);
+        } else if (argsLen > TAB_ACTION_MAX_ARGS) {
+            error = QStringLiteral("args are over %1 bytes").arg(TAB_ACTION_MAX_ARGS);
+        } else {
+            QJsonParseError parsed;
+            const QJsonDocument doc = QJsonDocument::fromJson(
+                QByteArray::fromRawData(reinterpret_cast<const char *>(payload + argsAt), static_cast<int>(argsLen)),
+                &parsed);
+            if (parsed.error != QJsonParseError::NoError || !doc.isObject())
+                error = QStringLiteral("args are not a JSON object");
+            else
+                args = doc.object().toVariantMap();
+        }
+        if (!error.isEmpty()) {
+            qWarning() << "DaemonClient: TAB_ACTION_REQ request is malformed:" << error;
+            sendTabActionResponse(requestId, TAB_ACTION_REFUSED, QVariantMap{{QStringLiteral("error"), error}});
+            break;
+        }
+        emit tabActionRequested(requestId, requester, target, tabId, facts, paneIds, action,
+                                static_cast<int>(timeoutMs), args);
+        break;
+    }
+
     case MSG_PROFILE_REQ: {
         // [4B request_id][1B op][1B scope][36B tab_id][36B pane]
         // [2B count][count x 36B session id][2B len][name][2B len][other][2B len][settings]
@@ -2667,6 +2887,61 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
                                            static_cast<int>(SESSION_ID_LEN));
         emit profileRequested(read_u32_le(payload), payload[4], payload[5], checkedTabAt(payload + 6),
                               checkedTabAt(payload + 6 + SESSION_ID_LEN), paneIds, fields[0], fields[1], fields[2]);
+        break;
+    }
+
+    case MSG_BROWSER_REQ: {
+        // [4B request_id][36B requester][36B browser_id][1B action]
+        // [4B timeout_ms][4B args_len][args]
+        // Only a daemon that granted CAP2_BROWSER forwards one; from any other
+        // it is not this message. One whose lengths do not add up is dropped,
+        // as nothing in it can be trusted to answer; one whose fields do not
+        // hold is answered BROWSER_REFUSED rather than left to time out. The
+        // action is passed on unchecked: QML refuses one it does not know.
+        if (!(_capabilities2 & CAP2_BROWSER)) break;
+        const uint32_t fixed = 4 + 2 * SESSION_ID_LEN + 1 + 4 + 4;
+        if (len < fixed || len - fixed != read_u32_le(payload + fixed - 4)) {
+            qWarning() << "DaemonClient: BROWSER_REQ payload has invalid size";
+            break;
+        }
+        const quint32 requestId = read_u32_le(payload);
+        if (requestId == 0) {
+            qWarning() << "DaemonClient: BROWSER_REQ request is malformed";
+            break;
+        }
+        const QString requester = QString::fromLatin1(reinterpret_cast<const char *>(payload + 4),
+                                                      static_cast<int>(SESSION_ID_LEN));
+        const QString browserId = checkedTabAt(payload + 4 + SESSION_ID_LEN);
+        const quint8 action = payload[4 + 2 * SESSION_ID_LEN];
+        const uint32_t timeoutMs = read_u32_le(payload + 4 + 2 * SESSION_ID_LEN + 1);
+        const uint32_t argsLen = len - fixed;
+        _rememberBrowserRequest(requestId, std::min(timeoutMs, BROWSER_MAX_TIMEOUT_MS));
+        QString error;
+        QVariantMap args;
+        if (!isLowercaseUuid(requester)) {
+            error = QStringLiteral("the request names no session it came from");
+        } else if (!browserId.isEmpty() && !isLowercaseUuid(browserId)) {
+            error = QStringLiteral("browser_id is not a browser pane's id");
+        } else if (timeoutMs < 1 || timeoutMs > BROWSER_MAX_TIMEOUT_MS) {
+            error = QStringLiteral("timeout_ms is not 1 to %1").arg(BROWSER_MAX_TIMEOUT_MS);
+        } else if (argsLen > BROWSER_MAX_ARGS) {
+            error = QStringLiteral("args are over %1 bytes").arg(BROWSER_MAX_ARGS);
+        } else {
+            QJsonParseError parsed;
+            const QJsonDocument doc = QJsonDocument::fromJson(
+                QByteArray::fromRawData(reinterpret_cast<const char *>(payload + fixed), static_cast<int>(argsLen)),
+                &parsed);
+            if (parsed.error != QJsonParseError::NoError || !doc.isObject())
+                error = QStringLiteral("args are not a JSON object");
+            else
+                args = doc.object().toVariantMap();
+        }
+        if (!error.isEmpty()) {
+            qWarning() << "DaemonClient: BROWSER_REQ request is malformed:" << error;
+            sendBrowserResponse(requestId, BROWSER_REFUSED, QVariantMap{{QStringLiteral("error"), error}});
+            break;
+        }
+        emit browserRequested(requestId, requester, browserId, action, static_cast<int>(timeoutMs), args);
         break;
     }
 
