@@ -267,13 +267,19 @@ public:
     /// WEB_SETTINGS_MIN, or the payload last sent.
     bool sendBrowserPanes(const QByteArray &payload);
     bool sendWebSettings(const QByteArray &payload);
+    /// The MSG_BROWSING_DATA, a whole payload, sent as sendBrowserPanes()
+    /// sends its list: only to a daemon that granted CAP2_REMOTE_BROWSING, and
+    /// only when it differs from the last one sent on this connection. Returns
+    /// false when nothing was sent: no connection, the bit not granted, a
+    /// payload shorter than its two counts, or the payload last sent.
+    bool sendBrowsingData(const QByteArray &payload);
     /// Answer a paneAiResumeRequested(), paneAiAnswerRequested(),
-    /// closedTabReopenRequested(), closedTabDeleteRequested() or
-    /// remoteBrowserRequested() with a RemoteActionStatus; one the protocol
-    /// does not have goes as REMOTE_ACTION_UNKNOWN. Sent only for a request
-    /// that came on this connection and has no answer yet: after a reconnect
-    /// the same number can name another request. Returns false when nothing
-    /// was sent.
+    /// closedTabReopenRequested(), closedTabDeleteRequested(),
+    /// remoteBrowserRequested() or remoteBrowsingRequested() with a
+    /// RemoteActionStatus; one the protocol does not have goes as
+    /// REMOTE_ACTION_UNKNOWN. Sent only for a request that came on this
+    /// connection and has no answer yet: after a reconnect the same number
+    /// can name another request. Returns false when nothing was sent.
     bool sendRemoteActionResp(quint32 requestId, quint8 status);
 
     /// Ask the daemon to drop every note record no live session or window can
@@ -434,6 +440,16 @@ signals:
     /// one and for a CLOSE. Checked and answered as paneAiResumeRequested().
     void remoteBrowserRequested(quint32 requestId, quint8 action, const QString &sessionId,
                                 const QString &browserId, const QString &url);
+    /// A remote client asked to change the app's bookmarks
+    /// (MSG_REMOTE_BROWSING_REQ, CAP2_REMOTE_BROWSING only). `op` is a
+    /// RemoteBrowsingOp, and each field is as that op takes it, else empty
+    /// (`index` 0): `id` and `folderId` 1 to BROWSING_ID_MAX of [0-9A-Za-z_-],
+    /// `index` a place in the folder or BROWSING_INDEX_END for the end,
+    /// `text` at most TAB_LIST_TEXT_MAX bytes of UTF-8 without a control byte,
+    /// `url` a remote_browser_url_ok() address. Checked and answered as
+    /// paneAiResumeRequested().
+    void remoteBrowsingRequested(quint32 requestId, quint8 op, const QString &id, const QString &folderId,
+                                 quint16 index, const QString &text, const QString &url);
     /// A client asked for this session's tab to sit at `tabIndex` within
     /// `windowId`. Separate from sessionMetaReceived so the rename path keeps
     /// its existing signature and cannot be disturbed by layout traffic.
@@ -627,7 +643,8 @@ private:
     void _rememberTabActionRequest(quint32 requestId, quint32 timeoutMs);
     // What this connection last sent of what remote clients are shown: each
     // pane's MSG_PANE_AI_SESSION and MSG_PANE_AI_ASK by its session id, the
-    // MSG_CLOSED_TABS and MSG_BROWSER_PANES lists and the MSG_WEB_SETTINGS.
+    // MSG_CLOSED_TABS and MSG_BROWSER_PANES lists, the MSG_BROWSING_DATA and
+    // the MSG_WEB_SETTINGS.
     // And the remote requests that came on it and have no answer yet, each
     // kept until a newer one comes after TAB_OPEN_TIMEOUT_MS from its own, by
     // when the daemon has stopped waiting for it. All forgotten with the
@@ -636,6 +653,7 @@ private:
     QHash<QByteArray, QByteArray> _aiAsksSent;
     QByteArray _closedTabsSent;
     QByteArray _browserPanesSent;
+    QByteArray _browsingDataSent;
     QByteArray _webSettingsSent;
     QHash<quint32, QDeadlineTimer> _remoteActions;
     // The MSG_BROWSER_REQs that came on this connection and have no answer

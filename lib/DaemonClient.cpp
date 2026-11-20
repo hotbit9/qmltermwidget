@@ -30,6 +30,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <QStringDecoder>
 #include <QVariantMap>
 
 #include <algorithm>  // std::stable_sort
@@ -42,7 +43,7 @@ namespace Konsole {
 static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
-    CAP2_BROWSER | CAP2_REMOTE_BROWSER;
+    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B blen][build][TLV items]
@@ -98,6 +99,19 @@ static QByteArray utf8Prefix(const QString &text, int max)
         --cut;   // bytes[cut] continues the character before it
     bytes.truncate(cut);
     return bytes;
+}
+
+// A MSG_REMOTE_BROWSING_REQ text: at most TAB_LIST_TEXT_MAX bytes of UTF-8
+// without a control byte.
+static bool browsingTextOk(const uint8_t *at, size_t len)
+{
+    if (len > TAB_LIST_TEXT_MAX) return false;
+    for (size_t i = 0; i < len; ++i)
+        if (at[i] < 0x20 || at[i] == 0x7f) return false;
+    QStringDecoder decoder(QStringDecoder::Utf8, QStringDecoder::Flag::Stateless);
+    const QString decoded = decoder(QByteArrayView(at, static_cast<qsizetype>(len)));
+    Q_UNUSED(decoded);
+    return !decoder.hasError();
 }
 
 static void appendU16(QByteArray &to, int v)
@@ -1407,6 +1421,17 @@ bool DaemonClient::sendBrowserPanes(const QByteArray &payload)
     return true;
 }
 
+bool DaemonClient::sendBrowsingData(const QByteArray &payload)
+{
+    if (!isConnected() || !(_capabilities2 & CAP2_REMOTE_BROWSING)) return false;
+    // [2B history_count]...[2B node_count]...: the item is the whole payload.
+    if (payload.size() < 4 || payload == _browsingDataSent) return false;
+    _browsingDataSent = payload;
+    _sendRawMessage(MSG_BROWSING_DATA, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
 bool DaemonClient::sendWebSettings(const QByteArray &payload)
 {
     if (!isConnected() || !(_capabilities2 & CAP2_REMOTE_BROWSER)) return false;
@@ -1503,6 +1528,7 @@ void DaemonClient::_forgetAppState()
     _aiAsksSent.clear();
     _closedTabsSent.clear();
     _browserPanesSent.clear();
+    _browsingDataSent.clear();
     _webSettingsSent.clear();
     _remoteActions.clear();
     _browserRequests.clear();
@@ -2588,6 +2614,80 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         _rememberRemoteAction(requestId);
         emit remoteBrowserRequested(requestId, action, sessionId, browserId,
                                     QString::fromLatin1(reinterpret_cast<const char *>(url), static_cast<int>(urlLen)));
+        break;
+    }
+
+    case MSG_REMOTE_BROWSING_REQ: {
+        // [4B request_id][1B op][1B len][id][1B len][folder_id][2B index]
+        // [2B len][text][2B len][url], exactly REMOTE_BROWSING_REQ_FIXED + the
+        // four lengths; granted, checked and dropped as the ones above. A
+        // field the op does not take is empty, and index 0.
+        if (!(_capabilities2 & CAP2_REMOTE_BROWSING)) break;
+        if (len < REMOTE_BROWSING_REQ_FIXED) {
+            qWarning() << "DaemonClient: REMOTE_BROWSING_REQ payload has invalid size";
+            break;
+        }
+        const uint8_t *at = payload + 5;
+        const uint8_t *end = payload + len;
+        const auto field = [&](size_t width, const uint8_t *&data, size_t &size) {
+            if (static_cast<size_t>(end - at) < width) return false;
+            size = width == 1 ? at[0] : read_u16_le(at);
+            at += width;
+            if (static_cast<size_t>(end - at) < size) return false;
+            data = at;
+            at += size;
+            return true;
+        };
+        const uint8_t *id = nullptr, *folder = nullptr, *text = nullptr, *url = nullptr;
+        size_t idLen = 0, folderLen = 0, textLen = 0, urlLen = 0;
+        quint16 index = 0;
+        bool sized = field(1, id, idLen) && field(1, folder, folderLen) && end - at >= 2;
+        if (sized) {
+            index = read_u16_le(at);
+            at += 2;
+            sized = field(2, text, textLen) && field(2, url, urlLen) && at == end;
+        }
+        if (!sized) {
+            qWarning() << "DaemonClient: REMOTE_BROWSING_REQ payload has invalid size";
+            break;
+        }
+        const quint32 requestId = read_u32_le(payload);
+        const quint8 op = payload[4];
+        // What each op takes: id, folder id, index, text (and whether it may
+        // be empty), url.
+        bool takesId = false, takesFolder = false, takesIndex = false, takesText = false, textEmptyOk = false;
+        bool takesUrl = false, known = true;
+        switch (op) {
+        case BROWSING_ADD_BOOKMARK:    takesUrl = takesText = textEmptyOk = takesFolder = true; break;
+        case BROWSING_REMOVE_BOOKMARK: takesUrl = true; break;
+        case BROWSING_RENAME:          takesId = takesText = true; break;
+        case BROWSING_ADD_FOLDER:      takesText = takesFolder = true; break;
+        case BROWSING_DELETE:          takesId = true; break;
+        case BROWSING_MOVE:            takesId = takesFolder = takesIndex = true; break;
+        default:                       known = false; break;
+        }
+        // An id or folder id the op does not take, or the top level's, is empty.
+        const bool fieldsOk = (idLen == 0 || browsing_id_ok(id, idLen))
+            && (folderLen == 0 || browsing_id_ok(folder, folderLen))
+            && browsingTextOk(text, textLen)
+            && (urlLen == 0 || remote_browser_url_ok(url, urlLen))
+            && (takesId ? idLen > 0 : idLen == 0)
+            && (takesFolder || folderLen == 0)
+            && (takesIndex || index == 0)
+            && (takesText ? (textEmptyOk || textLen > 0) : textLen == 0)
+            && (takesUrl ? urlLen > 0 : urlLen == 0);
+        if (requestId == 0 || !known || !fieldsOk) {
+            qWarning() << "DaemonClient: REMOTE_BROWSING_REQ request is malformed";
+            break;
+        }
+        const auto latin1 = [](const uint8_t *data, size_t size) {
+            return QString::fromLatin1(reinterpret_cast<const char *>(data), static_cast<qsizetype>(size));
+        };
+        _rememberRemoteAction(requestId);
+        emit remoteBrowsingRequested(requestId, op, latin1(id, idLen), latin1(folder, folderLen), index,
+                                     QString::fromUtf8(reinterpret_cast<const char *>(text),
+                                                       static_cast<qsizetype>(textLen)),
+                                     latin1(url, urlLen));
         break;
     }
 
