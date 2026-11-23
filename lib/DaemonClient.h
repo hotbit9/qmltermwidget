@@ -222,6 +222,13 @@ public:
     /// waiting on this connection -- answered already, never asked here, or
     /// past the daemon's deadline for it.
     bool sendBrowserResponse(quint32 requestId, quint8 status, const QVariantMap &result);
+    /// CRT Plus's own notice to the AI tool of `sessionId` (MSG_TAB_NOTICE): it
+    /// goes into that session's inbox as a message from CRT Plus, and the nudge
+    /// announces it. `text`: 1 to TAB_MSG_MAX bytes of UTF-8, newline and tab
+    /// the only control characters. Returns false when nothing was sent: no
+    /// connection, a daemon that did not grant CAP2_APP_NOTICE, or text out of
+    /// those bounds. Nothing answers it.
+    bool sendTabNotice(const QString &sessionId, const QString &text);
     /// Tell the daemon that a CLOSE_TAB or CLOSE_PANE it sent for `sessionId`
     /// was not carried out, and why (WINDOW_CONTROL_REFUSED_*): the AI tool
     /// that asked hears it at once. Returns false when nothing was sent (no
@@ -281,10 +288,6 @@ public:
     /// connection and has no answer yet: after a reconnect the same number
     /// can name another request. Returns false when nothing was sent.
     bool sendRemoteActionResp(quint32 requestId, quint8 status);
-
-    /// Ask the daemon to drop every note record no live session or window can
-    /// reach. Safe only once a restore has finished -- see NOTE_OP_GC.
-    void collectOrphanNotes();
 
     /// Session / window note. `expectedRev` is the revision the caller believes
     /// it is replacing; pass NOTE_REV_ANY for a blind write. The daemon always
@@ -546,6 +549,10 @@ signals:
     void tabHandoverAsked(const QVariantMap &ask);
     /// The ask ended (MSG_TAB_HANDOVER_DONE); `outcome` is a TabHandoverOutcome.
     void tabHandoverDone(quint32 askId, quint8 outcome);
+    /// A Claude Code turn that hooks report began (`busy`) or ended in
+    /// `sessionId` (MSG_TAB_TURN, CAP2_APP_NOTICE only); after each handshake,
+    /// once for each turn under way then.
+    void sessionTurn(const QString &sessionId, bool busy);
     /// These asks come from one request and are shown as one
     /// (MSG_TAB_HANDOVER_GROUP); it comes before the asks it names.
     void tabHandoverGrouped(quint32 groupId, const QVariantList &askIds);

@@ -43,7 +43,7 @@ namespace Konsole {
 static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
-    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING;
+    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B blen][build][TLV items]
@@ -1064,14 +1064,6 @@ void DaemonClient::sendProfileIndex(const QByteArray &uuid, uint16_t index)
                     static_cast<uint32_t>(payload.size()));
 }
 
-void DaemonClient::collectOrphanNotes()
-{
-    // The session id is ignored by the GC op; send a fixed-length placeholder so
-    // the daemon's frame validation is not the thing that decides this works.
-    const QByteArray none(static_cast<int>(SESSION_ID_LEN), '0');
-    sendSessionNote(none, NOTE_OP_GC, NOTE_SCOPE_SESSION, NOTE_REV_ANY, QString(), 1);
-}
-
 bool DaemonClient::sendSessionNote(const QByteArray &uuid, quint8 op, quint8 scope,
                                   quint32 expectedRev, const QString &text,
                                   quint32 requestId)
@@ -1270,6 +1262,29 @@ bool DaemonClient::sendProfileResponse(quint32 requestId, quint8 status, const Q
     write_u16_le(head + 5, static_cast<uint16_t>(bytes.size()));
     payload += bytes;
     _sendRawMessage(MSG_PROFILE_RESP, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
+bool DaemonClient::sendTabNotice(const QString &sessionId, const QString &text)
+{
+    // Only to a daemon that granted CAP2_APP_NOTICE: to any other it is an
+    // unknown message, which it answers with an error.
+    if (!isConnected() || !(_capabilities2 & CAP2_APP_NOTICE)) return false;
+    const QByteArray id = sessionId.toLatin1();
+    const QByteArray bytes = text.toUtf8();
+    if (id.size() != qsizetype(SESSION_ID_LEN) || bytes.isEmpty() || bytes.size() > qsizetype(TAB_MSG_MAX))
+        return false;
+    for (const char c : bytes) {
+        const uchar b = static_cast<uchar>(c);
+        if ((b < 0x20 && b != '\n' && b != '\t') || b == 0x7f) return false;
+    }
+    // [36B session_id][2B len][text]
+    QByteArray payload = id;
+    payload.append(2, '\0');
+    write_u16_le(reinterpret_cast<uint8_t *>(payload.data()) + SESSION_ID_LEN, static_cast<uint16_t>(bytes.size()));
+    payload += bytes;
+    _sendRawMessage(MSG_TAB_NOTICE, reinterpret_cast<const uint8_t *>(payload.constData()),
                     static_cast<uint32_t>(payload.size()));
     return true;
 }
@@ -3124,6 +3139,19 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         for (uint8_t i = 0; i < payload[4]; ++i)
             askIds.append(read_u32_le(payload + 5 + 4 * i));
         emit tabHandoverGrouped(read_u32_le(payload), askIds);
+        break;
+    }
+
+    case MSG_TAB_TURN: {
+        // [36B session_id][1B busy], from a daemon that granted CAP2_APP_NOTICE only.
+        if (!(_capabilities2 & CAP2_APP_NOTICE)) break;
+        if (len != TAB_TURN_LEN || payload[SESSION_ID_LEN] > 1) {
+            qWarning() << "DaemonClient: TAB_TURN payload is malformed";
+            break;
+        }
+        emit sessionTurn(QString::fromLatin1(reinterpret_cast<const char *>(payload),
+                                             static_cast<int>(SESSION_ID_LEN)),
+                         payload[SESSION_ID_LEN] == 1);
         break;
     }
 
