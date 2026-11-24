@@ -2094,7 +2094,7 @@ QByteArray Session::captureScrollbackStatePayload() const
 //
 // Pack a CharacterColor into wire format:
 //   [1B kind][N bytes data]
-// kind constants (COLOR_KIND_*) live in protocol.h.
+// kind constants (COLOR_KIND_*) live in local_protocol.h.
 //
 // Konsole CharacterColor color spaces:
 //   COLOR_SPACE_UNDEFINED -> COLOR_KIND_DEFAULT
@@ -2141,7 +2141,7 @@ static int writeCharacterColor(uint8_t *dst, const CharacterColor &color)
     }
 }
 
-// Map Konsole rendition (quint8) -> wire attrs byte (ATTR_* in protocol.h).
+// Map Konsole rendition (quint8) -> wire attrs byte (ATTR_* in local_protocol.h).
 // Konsole stores rendition in 8 bits; RE_STRIKEOUT/RE_CONCEAL/RE_OVERLINE
 // (bits 8/9/10) are unreachable and mapped to 0.
 static uint8_t mapRendition(quint8 rend)
