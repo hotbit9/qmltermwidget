@@ -64,6 +64,11 @@ public:
     bool connectToDaemon();
     void disconnectFromDaemon();
     bool isConnected() const;
+    /// Whether the daemon answered the last connectToDaemon()'s HELLO by
+    /// refusing this app's version (MSG_ERROR, ERR_PROTOCOL_ERROR: see
+    /// LOCAL_PROTOCOL_VERSION). False after any other outcome, such as no
+    /// daemon running.
+    bool refusedForVersion() const { return _refusedForVersion; }
     uint32_t negotiatedCapabilities() const;
     /// The second capability word (TLV_CAPS2), 0 when the daemon did not
     /// grant one. CAP2_PANES gates every pane message below,
@@ -635,6 +640,7 @@ private:
     uint32_t _capabilities2;
     bool _authenticated;
     bool _reconnecting;  // true while auto-reconnect retry loop is active
+    bool _refusedForVersion = false;  // see refusedForVersion()
 
     // Handing tabs over, as this connection's daemon last told it: the asks
     // that have not ended, and the tabs handed over. Only these may be

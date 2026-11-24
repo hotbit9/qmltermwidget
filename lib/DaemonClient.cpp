@@ -188,6 +188,7 @@ bool DaemonClient::connectToDaemon()
     _socket = new QLocalSocket(this);
     _recvBuf.clear();
     _authenticated = false;
+    _refusedForVersion = false;
     _capabilities = 0;
     _capabilities2 = 0;
     _forgetTabHandovers();
@@ -269,6 +270,12 @@ bool DaemonClient::connectToDaemon()
     uint32_t payloadLen = read_u32_le(buf + 1);
 
     if (type == MSG_ERROR) {
+        // The HELLO above is well formed, so the daemon answers it with
+        // ERR_PROTOCOL_ERROR only when its version is not ours: its
+        // LOCAL_PROTOCOL_VERSION differs, or its PROTOCOL_VERSION is newer.
+        _refusedForVersion = payloadLen >= 1
+            && static_cast<size_t>(_recvBuf.size()) >= HEADER_SIZE + 1
+            && buf[HEADER_SIZE] == ERR_PROTOCOL_ERROR;
         QString err = QStringLiteral("Daemon rejected HELLO");
         if (payloadLen >= 3 && static_cast<size_t>(_recvBuf.size()) >= HEADER_SIZE + payloadLen) {
             const uint8_t *p = buf + HEADER_SIZE;

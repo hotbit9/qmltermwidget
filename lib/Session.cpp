@@ -48,6 +48,7 @@
 
 #include "Pty.h"
 #include "PersistentPty.h"
+#include "DaemonClient.h"
 #include "local_protocol.h"
 #include "ScreenWindow.h"
 //#include "kptyprocess.h"
@@ -696,6 +697,14 @@ void Session::run()
         result = _shellProcess->start(exec, arguments,
                                       localEnv,
                                       workDir, windowId(), _addToUtmp);
+
+        // Say so only when a daemon is running and refused this app as another
+        // version: with no daemon at all, as in a build without one, the local
+        // shell is all there is and stays quiet.
+        if (result >= 0 && DaemonClient::instance()->refusedForVersion()) {
+            const char *msg = "\033[33m[Session daemon is a different version — this shell won't persist]\033[0m\r\n\r\n";
+            _emulation->receiveData(msg, strlen(msg));
+        }
     }
 
     if (result < 0) {
