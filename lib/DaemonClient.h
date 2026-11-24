@@ -331,7 +331,7 @@ public:
     // is used ONLY to judge distinctiveness (>= 40 chars) and to de-dup repeated
     // frames; the bytes actually placed on the wire are the RAW (un-lowered,
     // un-folded) line text so they go through the daemon's single canonical
-    // normalizer (transcript_normalize_line) IDENTICALLY to the candidate corpus
+    // normalizer IDENTICALLY to the candidate corpus
     // — Qt's Unicode-aware folding would otherwise diverge from the daemon's
     // ASCII-only normalizer on non-ASCII bytes and silently break the match.
     // Lines are joined with '\n'. Returns an empty QByteArray if no distinctive

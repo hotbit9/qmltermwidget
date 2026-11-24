@@ -39,7 +39,8 @@
 
 namespace Konsole {
 
-// What the app offers in TLV_CAPS2. Not CAP2_TAB_TARGET: that is a helper's.
+// What the app offers in TLV_CAPS2. Not the tab-target capability: that one is
+// a helper's.
 static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
@@ -160,7 +161,7 @@ DaemonClient::~DaemonClient()
 }
 
 // ---------------------------------------------------------------
-// Socket path (mirrors daemon's get_socket_dir() + "/sessiond.sock")
+// Socket path (the same path the daemon listens on)
 // ---------------------------------------------------------------
 
 QString DaemonClient::_socketPath()
@@ -1695,8 +1696,8 @@ QByteArray DaemonClient::buildTranscriptFingerprint(const QString &renderedText)
     const QList<QStringView> rawLines = QStringView(renderedText).split(u'\n');
 
     // NORMALIZATION PARITY (FIX 1): the daemon owns the ONE canonical normalizer
-    // (transcript_normalize_line) and applies it to BOTH the received fingerprint
-    // lines AND the candidate corpus. So we must NOT pre-fold the bytes we put on
+    // and applies it to BOTH the received fingerprint lines AND the candidate
+    // corpus. So we must NOT pre-fold the bytes we put on
     // the wire — sending Qt's Unicode-aware simplified()/toLower() bytes would
     // diverge from the daemon's ASCII-only normalizer on any non-ASCII char and
     // silently kill the match. Instead we send the RAW (un-lowered, un-collapsed)

@@ -47,8 +47,9 @@ static constexpr char16_t GLYPH_POINTER = 0x276F;  // ❯ selection pointer
 static constexpr int kRegionContextRows = 8;
 
 // ---------------------------------------------------------------------------
-// Agent prompt-variant registry. Ported from daemon/autoanswer.cpp and widened
-// to every captured family (docs/auto-answer-fixtures/CAPTURES2.txt/CAPTURES3):
+// Agent prompt-variant registry. Ported from the session daemon's own registry
+// and widened to every captured family
+// (docs/auto-answer-fixtures/CAPTURES2.txt/CAPTURES3):
 //   * Bash "Do you want to proceed?"  N=3 (Yes / always-allow / No) and the
 //     genuine two-option N=2 (Yes / No). N=3 is tried first; the extra-options
 //     guard keeps N=2 off a 3-option box.
@@ -626,7 +627,8 @@ static quint32 fnv1a(const QString &s)
 // ===========================================================================
 
 // Try ONE variant with its question already located at row `qrow`. Returns true
-// and fills `out` on a full structural match. (Ports match_variant §4b.)
+// and fills `out` on a full structural match. (Ports the daemon recognizer's
+// per-variant match.)
 static bool matchVariantAtRow(const QVector<QString> &rows, int qrow,
                               const AAVariant &v, AutoAnswerMatch &out,
                               AutoAnswerDiag *diag = nullptr)

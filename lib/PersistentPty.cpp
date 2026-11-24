@@ -216,12 +216,11 @@ void PersistentPty::setWindowSize(int lines, int cols)
 
     // Mac-authoritative PTY size policy: the Mac ALWAYS owns the PTY size and
     // must ALWAYS send its resize, even while a remote client is attached.
-    // The daemon honors LOCAL resizes and ignores REMOTE ones
-    // (handle_resize at daemon/event_loop.cpp), so this is a local resize at
-    // the Mac's own size — no duplication risk. (_remoteOwnsSize now means
-    // "a remote client is attached", NOT "remote owns the size"; it must no
-    // longer suppress the Mac's resize. It still drives the "Remote
-    // controlled" overlay via remoteControlChanged.)
+    // The daemon honors LOCAL resizes and ignores REMOTE ones, so this is a
+    // local resize at the Mac's own size — no duplication risk.
+    // (_remoteOwnsSize now means "a remote client is attached", NOT "remote
+    // owns the size"; it must no longer suppress the Mac's resize. It still
+    // drives the "Remote controlled" overlay via remoteControlChanged.)
     if (_attached && !_sessionId.isEmpty() && !_replaying) {
         sendResizeAndTrack(static_cast<uint16_t>(lines),
                            static_cast<uint16_t>(cols));
@@ -287,8 +286,8 @@ void PersistentPty::setEmptyPTYProperties()
 
 qint64 PersistentPty::processId() const
 {
-    // The daemon owns the shell process — its PID lives in DaemonSession::shell_pid
-    // on the daemon side.  The Mac client doesn't need it; foreground process info
+    // The daemon owns the shell process — its PID is kept on the daemon
+    // side.  The Mac client doesn't need it; foreground process info
     // is derived locally via tcgetpgrp() relayed through MSG_FG_PROCESS_UPDATE.
     return 0;
 }
@@ -605,11 +604,10 @@ void PersistentPty::handleReplayEnd()
 
     // Defer the post-replay SIGWINCH trigger. We'd like to fire a resize
     // here so the daemon SIGWINCHes the shell and TUI apps redraw, but we
-    // CANNOT safely call sendResize yet: apply_client_size at
-    // daemon/event_loop.cpp:276 unconditionally clears resize_owner_fd = 0
-    // on every local MSG_RESIZE, silently stealing size ownership from
-    // whichever remote is driving the PTY. The attach queue delivers
-    // REPLAY_END BEFORE SESSION_CONTROL_STATUS (see event_loop.cpp:1030),
+    // CANNOT safely call sendResize yet: the daemon unconditionally makes
+    // the local side the size owner on every local MSG_RESIZE, silently
+    // stealing size ownership from whichever remote is driving the PTY.
+    // The attach queue delivers REPLAY_END BEFORE SESSION_CONTROL_STATUS,
     // so at this exact moment we do not yet know if the session is
     // remote-owned. Instead of guessing from size equality (which has
     // false positives and false negatives), we set a pending flag and
@@ -792,10 +790,10 @@ void PersistentPty::handleSessionControlStatus(bool remoteOwns, const QString &d
     // one-shot post-replay resize and let the Mac's normal setWindowSize
     // path drive the SIGWINCH instead — the unconditional
     // effectivePtySizeChanged() emit below still re-evaluates the emulator
-    // size. (Historically this gate also prevented apply_client_size from
-    // stealing resize ownership, but under the Mac-authoritative policy the
-    // daemon ignores remote resizes and a local resize always sets
-    // resize_owner_fd = 0, so there is no ownership left to steal.)
+    // size. (Historically this gate also kept a local resize from stealing
+    // resize ownership, but under the Mac-authoritative policy the daemon
+    // ignores remote resizes and a local resize always makes the local side
+    // the owner, so there is no ownership left to steal.)
     // In the solo / no-remote case, the resize fires:
     //   - Solo reattach with matching dims → triggers SIGWINCH, TUI redraws
     //   - Solo reattach with STALE daemon dims (view resized during
@@ -817,7 +815,7 @@ void PersistentPty::handleSessionControlStatus(bool remoteOwns, const QString &d
 
     // Emit UNCONDITIONALLY — not just on ownership transitions. The daemon
     // sends MSG_SESSION_CONTROL_STATUS to every LOCAL client on attach
-    // (event_loop.cpp:1030) and on ownership changes, so this handler is
+    // and on ownership changes, so this handler is
     // the single point where post-attach state stabilization happens. A
     // solo → solo non-transition still needs to drive updateTerminalSize
     // so the formula re-evaluates against whatever sendResizeAndTrack just

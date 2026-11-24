@@ -24,16 +24,15 @@
 // NOT log-only: a match here leads to a real keystroke. KSession::runAutoAnswerScan
 // feeds this detector, and on a match -- past the misfire guard, the per-session
 // phrase gate and the one-shot latch -- sends "1" via sendTextSynthetic(). The
-// DAEMON's separate recognizer (daemon/autoanswer.cpp) is the log-only one; it
-// only reports WOULD_FIRE and never injects. Do not conflate the two.
+// session DAEMON's separate recognizer is the log-only one; it only reports
+// what it would answer and never injects. Do not conflate the two.
 //
 // This is the APP-SIDE recognizer: it operates on the terminal EMULATOR's
 // already-rendered visible grid (one clean text row per line, wrapping and
 // absolute-column cursor moves already resolved) rather than the raw PTY byte
-// stream. It is a faithful port of the VALIDATED structural rules from the
-// daemon recognizer (daemon/autoanswer.cpp match_variant / structural_match) —
-// minus the byte-level ANSI parser and its fail-closed states, which the
-// emulator has already done for us.
+// stream. It is a faithful port of the VALIDATED structural rules of the
+// daemon's own recognizer — minus the byte-level ANSI parser and its
+// fail-closed states, which the emulator has already done for us.
 //
 // A match requires: one of the known question prefixes, the complete ordered
 // option set with the U+276F pointer resting on option 1, option 1's label being

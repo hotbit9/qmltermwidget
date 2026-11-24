@@ -1764,7 +1764,7 @@ void KSession::setAutoAnswerEnabled(bool enabled)
             m_autoAnswerDebounce = new QTimer(this);
             m_autoAnswerDebounce->setSingleShot(true);
             // ~400 ms settle: the box renders in a burst then goes quiet, so we
-            // scan once output stops (mirrors the daemon's AA_SETTLE_MS window).
+            // scan once output stops (mirrors the daemon's own settle window).
             m_autoAnswerDebounce->setInterval(400);
             connect(m_autoAnswerDebounce, &QTimer::timeout,
                     this, &KSession::runAutoAnswerScan);

@@ -208,9 +208,9 @@ private:
     void _writeToScrollbackRing(const char *data, int len);
 
     // Send a resize to the daemon AND update the local _remotePtyRows/Cols
-    // tracker. The daemon excludes us from its own MSG_SIZE_CHANGED
-    // broadcasts (broadcast_size_changed exclude_fd), so handleSizeChanged
-    // won't refresh the tracker after our own send. Use this helper at
+    // tracker. The daemon does not send its MSG_SIZE_CHANGED broadcast back
+    // to the client whose resize caused it, so handleSizeChanged won't
+    // refresh the tracker after our own send. Use this helper at
     // every direct sendResize call site to keep the tracker accurate.
     // Pre-condition: _attached && !_sessionId.isEmpty().
     void sendResizeAndTrack(uint16_t rows, uint16_t cols);
@@ -266,9 +266,10 @@ private:
     int _remotePtyCols = 0;  // captured for diagnostics; not used by the fix
     // Set by handleReplayEnd to request a post-replay SIGWINCH trigger.
     // handleSessionControlStatus processes it once ownership is known,
-    // firing the resize only if the session is NOT remote-owned. This
-    // avoids apply_client_size's unconditional resize_owner_fd = 0 behavior
-    // from stealing ownership on attach to remote-owned sessions.
+    // firing the resize only if the session is NOT remote-owned. This keeps
+    // a local resize, which the daemon always takes as making the local side
+    // the size owner, from stealing ownership on attach to remote-owned
+    // sessions.
     bool _pendingPostReplaySigwinch = false;
     bool _attached = false;
     bool _sessionExited = false;
