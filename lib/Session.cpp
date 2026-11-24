@@ -48,7 +48,7 @@
 
 #include "Pty.h"
 #include "PersistentPty.h"
-#include "protocol.h"
+#include "local_protocol.h"
 #include "ScreenWindow.h"
 //#include "kptyprocess.h"
 #include "TerminalDisplay.h"

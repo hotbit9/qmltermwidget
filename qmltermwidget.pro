@@ -13,18 +13,11 @@ DESTDIR = $$OUT_PWD/QMLTermWidget
 DEFINES += HAVE_POSIX_OPENPT HAVE_SYS_TIME_H
 macx:DEFINES += HAVE_UTMPX _UTMPX_COMPAT HAVE_PTSNAME HAVE_UNLOCKPT HAVE_GRANTPT
 
-# Match app.pro: short git SHA used as the HELLO build_id sent to crt-sessiond.
-# Must match the daemon's DAEMON_BUILD_ID. Falls back to QCoreApplication
-# applicationVersion() when not built from a git checkout.
-APP_BUILD_ID = $$system(git -C \"$$PWD/..\" rev-parse --short=12 HEAD 2>/dev/null)
-!isEmpty(APP_BUILD_ID) {
-    DEFINES += APP_BUILD_ID=\\\"$$APP_BUILD_ID\\\"
-}
-
 INCLUDEPATH += $$PWD/lib
 DEPENDPATH  += $$PWD/lib
 INCLUDEPATH += $$PWD/src
-INCLUDEPATH += $$PWD/../daemon
+# What the app and the daemon share: the local protocol and the code both run.
+INCLUDEPATH += $$PWD/../shared
 
 HEADERS += $$PWD/src/qmltermwidget_plugin.h \
 
@@ -35,7 +28,7 @@ QMAKE_POST_LINK = $(COPY_DIR) \"$$PWD/lib/color-schemes\" \"$$DESTDIR\" && \
     $$QMAKE_COPY \"$$PWD/src/QMLTermScrollbar.qml\" \"$$DESTDIR\"
 
 SOURCES += $$PWD/src/qmltermwidget_plugin.cpp \
-    $$PWD/../daemon/prompt_block.cpp
+    $$PWD/../shared/prompt_block.cpp
 
 OTHER_FILES += \
     src/QMLTermScrollbar.qml \

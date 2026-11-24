@@ -22,7 +22,7 @@ HEADERS += $$PWD/lib/AutoAnswerDetector.h \
     $$PWD/lib/Pty.h \
     $$PWD/lib/PersistentPty.h \
     $$PWD/lib/DaemonClient.h \
-    $$PWD/../daemon/ring_buffer.h \
+    $$PWD/../shared/ring_buffer.h \
     $$PWD/lib/ProcessInfo.h \
     $$PWD/lib/Screen.h \
     $$PWD/lib/ScreenWindow.h \
@@ -54,7 +54,7 @@ SOURCES += $$PWD/lib/AutoAnswerDetector.cpp \
     $$PWD/lib/Pty.cpp \
     $$PWD/lib/PersistentPty.cpp \
     $$PWD/lib/DaemonClient.cpp \
-    $$PWD/../daemon/ring_buffer.cpp \
+    $$PWD/../shared/ring_buffer.cpp \
     #$$PWD/lib/qtermwidget.cpp \
     $$PWD/lib/Screen.cpp \
     $$PWD/lib/ScreenWindow.cpp \

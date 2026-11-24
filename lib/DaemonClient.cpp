@@ -46,7 +46,7 @@ static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
-//   [1B version][4B caps][4B pid][2B mlen][model][2B blen][build][TLV items]
+//   [1B version][4B caps][4B pid][2B mlen][model][2B vlen][version][TLV items]
 // masked to what this client offered. 0 when the item is missing, as from a
 // daemon that predates it. CAP2_APP_TAB_CHECK only along with CAP2_PANES and
 // CAP2_CONTROL_ORIGIN, the only way the daemon grants it: its layouts have the
@@ -57,9 +57,9 @@ static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
 static uint32_t helloOkCapabilities2(const uint8_t *payload, uint32_t len)
 {
     if (len < 11) return 0;
-    const uint32_t buildAt = 11u + read_u16_le(payload + 9);
-    if (buildAt + 2 > len) return 0;
-    const uint32_t tlvAt = buildAt + 2u + read_u16_le(payload + buildAt);
+    const uint32_t versionAt = 11u + read_u16_le(payload + 9);
+    if (versionAt + 2 > len) return 0;
+    const uint32_t tlvAt = versionAt + 2u + read_u16_le(payload + versionAt);
     if (tlvAt > len) return 0;
     const uint8_t *value = nullptr;
     size_t valueLen = 0;
@@ -145,7 +145,6 @@ DaemonClient::DaemonClient(QObject *parent)
     , _capabilities2(0)
     , _authenticated(false)
     , _reconnecting(false)
-    , _daemonBuildId()
 {
     _heartbeatTimer->setInterval(30000);  // 30 seconds
     connect(_heartbeatTimer, &QTimer::timeout, this, &DaemonClient::sendPing);
@@ -190,7 +189,6 @@ bool DaemonClient::connectToDaemon()
     _authenticated = false;
     _capabilities = 0;
     _capabilities2 = 0;
-    _daemonBuildId.clear();
     _forgetTabHandovers();
     _forgetAppState();
     _heldNotes.clear();   // their panes send their own again on the next connection
@@ -215,31 +213,25 @@ bool DaemonClient::connectToDaemon()
     // consume the HELLO_OK response before we can read it here.
     _socket->blockSignals(true);
 
-    // HELLO payload: [1B version][4B capabilities][4B client_pid][2B build_len][build...]
+    // HELLO payload: [1B version][4B capabilities][4B client_pid]
+    //               [2B 2][2B LOCAL_PROTOCOL_VERSION]
     //               [TLV_CAPS2 item: 1B tag][1B len = 4][4B caps2]
-    // Build id: short git SHA when built from a git checkout (see APP_BUILD_ID
-    // in app.pro), otherwise fall back to applicationVersion() so a tarball
-    // build still sends a non-empty id. Must match the daemon's DAEMON_BUILD_ID
-    // for the same source revision, otherwise the daemon will self-exit on
-    // connect (see handle_hello() in daemon/event_loop.cpp).
-#ifdef APP_BUILD_ID
-    const QByteArray appBuildId = QByteArray(APP_BUILD_ID);
-#else
-    const QByteArray appBuildId = QCoreApplication::applicationVersion().toUtf8();
-#endif
-    const uint16_t buildLen = static_cast<uint16_t>(qMin<int>(appBuildId.size(), MAX_BUILD_ID_LEN));
-    QByteArray hello(11 + buildLen + 6, Qt::Uninitialized);
+    // A daemon of another LOCAL_PROTOCOL_VERSION refuses us with MSG_ERROR; one
+    // whose executable has been replaced exits instead of answering, and the
+    // reconnect loop reaches the new one (see LOCAL_PROTOCOL_VERSION in
+    // local_protocol.h).
+    const uint16_t versionLen = sizeof(LOCAL_PROTOCOL_VERSION);
+    QByteArray hello(11 + versionLen + 6, Qt::Uninitialized);
     uint8_t *helloData = reinterpret_cast<uint8_t *>(hello.data());
     helloData[0] = PROTOCOL_VERSION;
     write_u32_le(helloData + 1, DAEMON_CAPABILITIES);
     write_u32_le(helloData + 5, static_cast<uint32_t>(QCoreApplication::applicationPid()));
-    write_u16_le(helloData + 9, buildLen);
-    if (buildLen > 0)
-        memcpy(helloData + 11, appBuildId.constData(), buildLen);
-    // Offered to every daemon: an older one ignores what follows the build id.
-    helloData[11 + buildLen] = TLV_CAPS2;
-    helloData[12 + buildLen] = 4;
-    write_u32_le(helloData + 13 + buildLen, kAppCapabilities2);
+    write_u16_le(helloData + 9, versionLen);
+    write_u16_le(helloData + 11, LOCAL_PROTOCOL_VERSION);
+    // Offered to every daemon: an older one ignores what follows the version.
+    helloData[11 + versionLen] = TLV_CAPS2;
+    helloData[12 + versionLen] = 4;
+    write_u32_le(helloData + 13 + versionLen, kAppCapabilities2);
 
     _sendRawMessage(MSG_HELLO, helloData, static_cast<uint32_t>(hello.size()));
     _socket->flush();  // Flush synchronously during handshake only
@@ -304,7 +296,8 @@ bool DaemonClient::connectToDaemon()
         return false;
     }
 
-    // Parse HELLO_OK: [1B version][4B capabilities][4B daemon_pid][2B model_len][model...][2B build_len][build...]
+    // Parse HELLO_OK: [1B version][4B capabilities][4B daemon_pid][2B model_len][model...]
+    // [2B 2][2B LOCAL_PROTOCOL_VERSION], which the daemon checked against ours.
     const uint8_t *payload = buf + HEADER_SIZE;
     if (payloadLen >= 9) {
         // uint8_t daemonVersion = payload[0];
@@ -312,19 +305,6 @@ bool DaemonClient::connectToDaemon()
         // uint32_t daemonPid = read_u32_le(payload + 5);
     }
     _capabilities2 = helloOkCapabilities2(payload, payloadLen);
-    _daemonBuildId.clear();
-    if (payloadLen >= 11) {
-        const uint16_t modelLen = read_u16_le(payload + 9);
-        const uint32_t buildLenOffset = 11u + modelLen;
-        if (buildLenOffset + 2 <= payloadLen) {
-            const uint16_t daemonBuildLen = read_u16_le(payload + buildLenOffset);
-            if (buildLenOffset + 2u + daemonBuildLen <= payloadLen) {
-                _daemonBuildId = QString::fromUtf8(
-                    reinterpret_cast<const char *>(payload + buildLenOffset + 2),
-                    daemonBuildLen);
-            }
-        }
-    }
     _authenticated = true;
 
     // Consume the HELLO_OK message from the receive buffer
@@ -361,7 +341,6 @@ void DaemonClient::disconnectFromDaemon()
     _authenticated = false;
     _capabilities = 0;
     _capabilities2 = 0;
-    _daemonBuildId.clear();
     _forgetTabHandovers();
     _forgetAppState();
     _heldNotes.clear();   // their panes send their own again on the next connection

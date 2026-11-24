@@ -38,7 +38,7 @@
 #include <QVariantList>
 #include <QVariantMap>
 
-#include "protocol.h"
+#include "local_protocol.h"
 
 namespace Konsole {
 
@@ -199,7 +199,7 @@ public:
     /// when nothing was sent (no connection, no CAP2_PANE_ARRANGE).
     bool sendPaneArrangeResponse(quint32 requestId, quint8 status);
     /// Answer a tabActionRequested() with a TabActionStatus and its result: on
-    /// TAB_ACTION_OK what the action gives (TabAction in protocol.h), otherwise
+    /// TAB_ACTION_OK what the action gives (TabAction in local_protocol.h), otherwise
     /// {"error": why}, which says CRT Plus could not do it when the result has
     /// no "error" text. A status the app may not give goes as
     /// TAB_ACTION_FAILED, and a result over TAB_ACTION_MAX_RESULT bytes of JSON
@@ -213,7 +213,7 @@ public:
     /// CAP2_PROFILES).
     bool sendProfileResponse(quint32 requestId, quint8 status, const QString &text);
     /// Answer a browserRequested() with a BrowserStatus and its result: on
-    /// BROWSER_OK what the action gives (BrowserAction in protocol.h),
+    /// BROWSER_OK what the action gives (BrowserAction in local_protocol.h),
     /// otherwise {"error": why}, which says CRT Plus could not do it when the
     /// result has no "error" text. A status past BROWSER_REFUSED goes as
     /// BROWSER_FAILED, and a result over BROWSER_MAX_RESULT bytes of JSON as
@@ -251,7 +251,7 @@ public:
     /// the next one. Returns false when nothing was sent.
     bool sendTabHandoverRevoke(const QString &targetSessionId);
 
-    /// What remote clients are shown, each a whole payload as protocol.h lays
+    /// What remote clients are shown, each a whole payload as local_protocol.h lays
     /// it out: a pane's MSG_PANE_AI_SESSION, a pane's MSG_PANE_AI_ASK, the
     /// MSG_CLOSED_TABS list. Each goes only to a daemon that granted its bit
     /// (CAP2_PANE_AI_RESUME, CAP2_PANE_AI_ASK, CAP2_CLOSED_TABS: an older one
@@ -635,7 +635,6 @@ private:
     uint32_t _capabilities2;
     bool _authenticated;
     bool _reconnecting;  // true while auto-reconnect retry loop is active
-    QString _daemonBuildId;
 
     // Handing tabs over, as this connection's daemon last told it: the asks
     // that have not ended, and the tabs handed over. Only these may be

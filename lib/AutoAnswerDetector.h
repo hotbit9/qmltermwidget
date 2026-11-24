@@ -51,7 +51,7 @@
 // That structural match is Claude Code's alone. The other AI command-line
 // programs (Codex, Gemini CLI, Copilot CLI, Antigravity CLI) are answered by the
 // second path below, matchAutoAnswerPrompt: the question is found with
-// find_prompt and question_contains from daemon/prompt_block.cpp, the same code
+// find_prompt and question_contains from shared/prompt_block.cpp, the same code
 // the daemon answers listed questions with, and the answer is Enter on the
 // option the pointer already rests on, which has to be option 1.
 
@@ -92,7 +92,7 @@ struct AutoAnswerPhrase {
 /// lists them. The same table as app/qml/AiCatalog.js: a phrase's or a rule's
 /// id starts with the AI's prefix ("codex.tool", "claude.user.1700000000"),
 /// the tab's foreground process names the AI, and MSG_TAB_RULES carries it in
-/// the flags byte as `wire` (TAB_AI_* in daemon/protocol.h). An id with no known
+/// the flags byte as `wire` (TAB_AI_* in shared/local_protocol.h). An id with no known
 /// prefix belongs to no AI in particular.
 struct AutoAnswerAi {
     const char *prefix;
@@ -129,7 +129,7 @@ void setAutoAnswerPhrases(const QVector<AutoAnswerPhrase> &phrases);
 QVector<AutoAnswerPhrase> autoAnswerPhrasesOf(const AutoAnswerAi &ai);
 
 /// Whether `program` (as Session::foregroundProgram names it) is a remote login
-/// -- ssh and the others TAB_REMOTE_LOGIN_PROGRAMS in daemon/ai_names.h lists --
+/// -- ssh and the others TAB_REMOTE_LOGIN_PROGRAMS in shared/ai_names.h lists --
 /// whose far end may run any of the AI programs.
 bool autoAnswerRemoteLogin(const QString &program);
 

@@ -22,7 +22,7 @@
 #include "AutoAnswerDetector.h"
 
 #include "prompt_block.h"   // the daemon's question recogniser, compiled into this library too
-#include "protocol.h"       // TAB_AI_*
+#include "local_protocol.h" // TAB_AI_*
 #include "ai_names.h"       // is_remote_login_program
 
 #include <string>
