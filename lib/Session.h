@@ -535,7 +535,7 @@ public:
     /**
      * Captures the most recent history rows as a serialized cell grid for
      * rendered-scrollback forwarding to remote clients. Encoded per the
-     * MSG_PUSH_RENDERED_SCROLLBACK wire format:
+     * PUSH_SCROLLBACK_RENDERED wire format:
      *   [4B row_count LE][2B cols LE]
      *   [rows...]   each: [2B cell_count LE][1B flags][cells...]
      *   [cells...]  each: [4B codepoint LE][1B attrs][1B wide_flags]
@@ -553,7 +553,7 @@ public:
 
     /**
      * Captures the active screen as a serialized cell grid for
-     * MSG_ACTIVE_SCREEN_SEED. Encoded as:
+     * MSG_PUSH_ACTIVE_SCREEN_SEED_AUTH. Encoded as:
      *   [36B session_id][8B epoch][8B sequence][8B applies_after_output_seq]
      *   [2B rows][2B cols][2B cursor_row][2B cursor_col]
      *   [rows...]   each: [2B cell_count][cells...]

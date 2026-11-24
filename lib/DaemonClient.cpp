@@ -1814,8 +1814,8 @@ void DaemonClient::sendAuthoritativeScrollbackPush(const QByteArray &uuid,
     //   [36B session_id]
     //   [1B kind][8B epoch][8B sequence][8B applies_after_output_seq]
     //   [rest = rendered cells body, captureRenderedScrollback() format]
-    // The daemon copies the post-session_id blob verbatim into the
-    // MSG_PUSH_RENDERED_SCROLLBACK it forwards to attached REMOTE clients.
+    // The daemon forwards the post-session_id blob verbatim to attached
+    // REMOTE clients.
     QByteArray payload;
     payload.resize(static_cast<int>(SESSION_ID_LEN +
                                     AUTHORITATIVE_SCROLLBACK_PREFIX_LEN +

@@ -43,8 +43,8 @@ static constexpr uint16_t kFallbackCols = 80;
 PersistentPty::PersistentPty(QObject *parent)
     : PtyInterface(parent)
 {
-    // 8 MB byte ring — matches DEFAULT_RING_BUFFER_SIZE on the daemon side
-    // (see daemon/protocol.h). This buffer is the raw-byte capture used for
+    // 8 MB byte ring — the same size as the daemon's own ring buffer for
+    // each session. This buffer is the raw-byte capture used for
     // .enc save/restore across app launches AND for the response to
     // MSG_REQUEST_SCROLLBACK when a remote client attaches. Capping it at
     // 1 MB silently truncated history saved by Cmd+Q to roughly the last

@@ -112,7 +112,7 @@ public:
 
     QByteArray captureScrollback() const;
     QByteArray captureScrollbackStatePayload() const;
-    // Cell-based rendered scrollback (MSG_PUSH_RENDERED_SCROLLBACK).
+    // Cell-based rendered scrollback (MSG_PUSH_SCROLLBACK, PUSH_SCROLLBACK_RENDERED).
     // Returns an already-serialized payload (without the leading session_id),
     // capped to the most recent @p maxRows history rows.
     bool isOnAlternateScreen() const;

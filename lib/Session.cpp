@@ -2089,7 +2089,7 @@ QByteArray Session::captureScrollbackStatePayload() const
 }
 
 // ---------------------------------------------------------------------
-// Rendered-scrollback serialization (MSG_PUSH_RENDERED_SCROLLBACK payload)
+// Rendered-scrollback serialization (MSG_PUSH_SCROLLBACK, PUSH_SCROLLBACK_RENDERED)
 // ---------------------------------------------------------------------
 //
 // Pack a CharacterColor into wire format:

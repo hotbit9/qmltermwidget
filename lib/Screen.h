@@ -409,7 +409,7 @@ public:
      * (cells, line_wrapped) pairs. If history has fewer than @p maxRows rows,
      * all available rows are returned. Used for serializing pre-rendered
      * scrollback to remote clients (cell-based forwarding via
-     * MSG_PUSH_RENDERED_SCROLLBACK).
+     * MSG_PUSH_SCROLLBACK with PUSH_SCROLLBACK_RENDERED).
      */
     QVector<QPair<QVector<Character>, bool>> getHistoryRows(int maxRows) const;
 
