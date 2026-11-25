@@ -472,7 +472,7 @@ signals:
     void windowControlRequested(quint8 action, quint32 targetWindowId, quint16 targetTabIndex,
                                 const QString &targetSessionId = QString(), quint8 origin = 0,
                                 const QString &expectedTabId = QString());
-    /// A helper (crt-note, run by an AI tool in a tab) asked for a new tab.
+    /// A helper (crtplus, run by an AI tool in a tab) asked for a new tab.
     /// `originSessionId` names the tab it is running in, whose window the new
     /// tab belongs in; `folder` and `command` may be empty, meaning the defaults
     /// a tab opened by hand would get, and `title` names the tab (empty lets it
