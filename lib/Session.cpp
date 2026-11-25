@@ -1302,8 +1302,7 @@ void Session::close()
         // crt-sessiond keeps the record and its PTY master for as long as a
         // client holds the session, and it has no way to know the tab has gone.
         // Without this the app leaks one phantom session -- and one fd -- per
-        // tab that ended by itself, for as long as it runs, and the daemon's
-        // note collection treats those sessions as live and keeps their notes.
+        // tab that ended by itself, for as long as it runs.
         // requestClose() sends nothing when there is no session id, so the
         // local-Pty case is unaffected.
         if (auto *persistent = dynamic_cast<PersistentPty *>(_shellProcess))
