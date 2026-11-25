@@ -220,8 +220,7 @@ bool DaemonClient::connectToDaemon()
     //               [TLV_CAPS2 item: 1B tag][1B len = 4][4B caps2]
     // A daemon of another LOCAL_PROTOCOL_VERSION refuses us with MSG_ERROR; one
     // whose executable has been replaced exits instead of answering, and the
-    // reconnect loop reaches the new one (see LOCAL_PROTOCOL_VERSION in
-    // local_protocol.h).
+    // reconnect loop reaches the new one.
     const uint16_t versionLen = sizeof(LOCAL_PROTOCOL_VERSION);
     QByteArray hello(11 + versionLen + 6, Qt::Uninitialized);
     uint8_t *helloData = reinterpret_cast<uint8_t *>(hello.data());
