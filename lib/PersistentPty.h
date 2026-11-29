@@ -23,6 +23,7 @@
 #define PERSISTENTPTY_H
 
 #include "PtyInterface.h"
+#include "PromptSourceTags.h"
 #include "ring_buffer.h"
 #include <QByteArray>
 #include <QEventLoop>
@@ -90,6 +91,13 @@ public:
     void handleSessionControlStatus(bool remoteOwns, const QString &deviceName, bool watching);
     void handleFontDataRequest(const QString &fontName);
     void handleCursorVisibility(bool visible);
+    // MSG_PROMPT_SOURCE: `replace` (PROMPT_SOURCE_LIST) the session's whole
+    // list, else one more prompt after those.
+    void handlePromptSources(bool replace, const QVector<PromptSource> &sources);
+
+    /// Who typed the prompts Claude Code was given in this session, oldest
+    /// first, as the daemon keeps them. Empty from a daemon that does not say.
+    const QVector<PromptSource> &promptSources() const { return _promptSources; }
 
     bool remoteOwnsSize() const { return _remoteOwnsSize; }
     /// An attached remote client has its app in the FOREGROUND, so the session's
@@ -179,6 +187,7 @@ signals:
     void sessionReattached();
     void fontDataRequested(const QString &fontName);
     void remoteControlChanged(bool remoteOwns, const QString &deviceName);
+    void promptSourcesChanged();
     // Emitted whenever the effective PTY size tracker (_remotePtyRows) may
     // have changed in a way that matters for Session::updateTerminalSize.
     // Sources: handleSizeChanged under the _remoteOwnsSize gate, and
@@ -283,6 +292,7 @@ private:
     bool _remoteOwnsSize = false;  // True while a remote client owns the PTY size
     QString _remoteControllerName;  // Device name of the remote controller
     bool _remoteWatching = false;  // Last remote_watching reported; read through remoteWatching()
+    QVector<PromptSource> _promptSources;  // see promptSources()
     int _promptSpaceRun = 0;       // Tracks consecutive spaces for PROMPT_SP filtering
     QEventLoop *_waitLoop = nullptr;  // For synchronous start()/waitForFinished()
     RingBuffer *_scrollbackRing;  // 8 MB client-side capture (matches daemon ring)

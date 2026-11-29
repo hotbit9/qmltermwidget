@@ -528,6 +528,11 @@ void PersistentPty::handleCreateOk(const QByteArray &uuid, qint64 createdAt)
     _sessionId = uuid;
     if (createdAt > 0)
         _createdAt = createdAt;
+    // A new session: no prompt in it yet, whatever the one before had.
+    if (!_promptSources.isEmpty()) {
+        _promptSources.clear();
+        emit promptSourcesChanged();
+    }
     DaemonClient::instance()->registerSession(_sessionId, this);
     emit sessionIdChanged();
 
@@ -539,6 +544,12 @@ void PersistentPty::handleAttachOk(uint16_t rows, uint16_t cols, qint64 createdA
 {
     _attachedLines = rows;
     _attachedCols = cols;
+    // The daemon's list for this session follows, from one that keeps it; drop
+    // the one held, which may be another session's.
+    if (!_promptSources.isEmpty()) {
+        _promptSources.clear();
+        emit promptSourcesChanged();
+    }
     if (createdAt > 0)
         _createdAt = createdAt;
     // Also seed the remote-PTY tracker. If the session happens to be
@@ -753,6 +764,17 @@ void PersistentPty::handleSizeChanged(uint16_t rows, uint16_t cols, bool remoteO
 
     if (valueChanged && _remoteOwnsSize)
         emit effectivePtySizeChanged();
+}
+
+void PersistentPty::handlePromptSources(bool replace, const QVector<PromptSource> &sources)
+{
+    if (replace)
+        _promptSources = sources;
+    else
+        _promptSources += sources;
+    if (_promptSources.size() > qsizetype(PROMPT_SOURCE_MAX))
+        _promptSources.remove(0, _promptSources.size() - qsizetype(PROMPT_SOURCE_MAX));
+    emit promptSourcesChanged();
 }
 
 void PersistentPty::handleSessionControlStatus(bool remoteOwns, const QString &deviceName,

@@ -1421,6 +1421,27 @@ void Screen::getImage( Character* dest, int size, int startLine, int endLine ) c
         dest[cursorIndex].rendition |= RE_CURSOR;
 }
 
+void Screen::getLineStart( Character* dest , int count , int line ) const
+{
+    Q_ASSERT( line >= 0 && line < history->getLines() + lines );
+    Q_ASSERT( count >= 0 );
+
+    const int histLines = history->getLines();
+    int length;
+    if (line < histLines) {
+        length = qMin(qMin(count, columns), history->getLineLen(line));
+        if (length > 0)
+            history->getCells(line, 0, length, dest);
+    } else {
+        const ImageLine &row = screenLines[line - histLines];
+        length = qMin(qMin(count, columns), int(row.size()));
+        for (int column = 0; column < length; ++column)
+            dest[column] = row.at(column);
+    }
+    for (int column = qMax(0, length); column < count; ++column)
+        dest[column] = defaultChar;
+}
+
 QVector<LineProperty> Screen::getLineProperties( int startLine , int endLine ) const
 {
     Q_ASSERT( startLine >= 0 );

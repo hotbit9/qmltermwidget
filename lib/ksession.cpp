@@ -150,6 +150,7 @@ KSession::KSession(QObject *parent) :
         [this](bool, const QString &) {
             emit remoteControlChanged();
         });
+    connect(m_session, &Konsole::Session::promptSourcesChanged, this, &KSession::promptSourcesChanged);
 
     // Route profile select requests from daemon to the matching KSession
     auto *dc = Konsole::DaemonClient::instance();
@@ -1415,6 +1416,11 @@ bool KSession::remoteWatching() const
 QString KSession::remoteControllerName() const
 {
     return m_session ? m_session->remoteControllerName() : QString();
+}
+
+QVector<Konsole::PromptSource> KSession::promptSources() const
+{
+    return m_session ? m_session->promptSources() : QVector<Konsole::PromptSource>();
 }
 
 void KSession::restoreSessionControl()

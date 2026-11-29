@@ -382,6 +382,12 @@ public:
     QString remoteControllerName() const;
 
     /**
+     * Returns who typed the prompts Claude Code was given in this session,
+     * oldest first (see Konsole::Session::promptSources()).
+     */
+    QVector<Konsole::PromptSource> promptSources() const;
+
+    /**
      * Sends a session-scoped restore-control request to the daemon,
      * detaching the remote controller from this session only.
      */
@@ -498,6 +504,7 @@ signals:
     void fontDataRequested(const QString &fontName);
 
     void remoteControlChanged();
+    void promptSourcesChanged();
     /// This pane's shell was replaced IN PLACE by a new daemon session (the
     /// crash / daemon-disconnect auto-restart path). The pane survives, so the
     /// UI must reset any unread badge rather than carry it onto a different

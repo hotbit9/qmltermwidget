@@ -21,6 +21,7 @@ HEADERS += $$PWD/lib/AutoAnswerDetector.h \
     $$PWD/lib/PtyInterface.h \
     $$PWD/lib/Pty.h \
     $$PWD/lib/PersistentPty.h \
+    $$PWD/lib/PromptSourceTags.h \
     $$PWD/lib/DaemonClient.h \
     $$PWD/../shared/ring_buffer.h \
     $$PWD/lib/ProcessInfo.h \
@@ -53,6 +54,7 @@ SOURCES += $$PWD/lib/AutoAnswerDetector.cpp \
     $$PWD/lib/ProcessInfo.cpp \
     $$PWD/lib/Pty.cpp \
     $$PWD/lib/PersistentPty.cpp \
+    $$PWD/lib/PromptSourceTags.cpp \
     $$PWD/lib/DaemonClient.cpp \
     $$PWD/../shared/ring_buffer.cpp \
     #$$PWD/lib/qtermwidget.cpp \

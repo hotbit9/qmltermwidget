@@ -165,6 +165,7 @@ void TerminalDisplay::setScreenWindow(ScreenWindow* window)
     }
 
     _screenWindow = window;
+    _promptTagFinder.reset();
 
     if ( window )
     {
@@ -191,12 +192,14 @@ void TerminalDisplay::setBackgroundColor(const QColor& color)
       _scrollBar->setPalette( QApplication::palette() );
 
     update();
+    emit plainColorsChanged();
 }
 void TerminalDisplay::setForegroundColor(const QColor& color)
 {
     _colorTable[DEFAULT_FORE_COLOR].color = color;
 
     update();
+    emit plainColorsChanged();
 }
 void TerminalDisplay::setColorTable(const ColorEntry table[])
 {
@@ -370,6 +373,7 @@ void TerminalDisplay::setVTFont(const QFont& f)
   m_font = font;
   fontChange(font);
   emit vtFontChanged();
+  updatePromptTags();   // where a tag goes is in pixels
 }
 
 void TerminalDisplay::setBoldIntense(bool value)
@@ -1522,6 +1526,12 @@ void TerminalDisplay::updateImage()
   // synchronous pass via flushPendingFilters(), so this never leaves a click /
   // hover stale.
   _filterUpdateTimer->start();
+
+  // Not debounced like the filters: a tag must move with its prompt in the
+  // frame the prompt moves in. Cheap enough for that -- nothing at all without
+  // a device's prompt in the session, else the screen's lines and only the
+  // history lines no earlier call read.
+  updatePromptTags();
 }
 
 void TerminalDisplay::showResizeNotification()
@@ -2392,6 +2402,7 @@ void TerminalDisplay::updateImageSize()
   }
 
   _resizing = false;
+  updatePromptTags();   // the margins and the grid may have moved
 }
 
 void TerminalDisplay::setScreenWindowResizeFrozen(bool frozen)
@@ -5749,9 +5760,72 @@ void TerminalDisplay::setSession(KSession * session)
 
         m_session->addView(this);
 
+        connect(m_session, &KSession::promptSourcesChanged, this, &TerminalDisplay::takePromptSources);
+        takePromptSources();
+
         setRandomSeed(m_session->getRandomSeed());
         update();
         emit sessionChanged();
+    }
+}
+
+void TerminalDisplay::takePromptSources()
+{
+    _promptTagFinder.setSources(m_session ? m_session->promptSources() : QVector<PromptSource>());
+    updatePromptTags();
+}
+
+// What QML draws the "from <device>" tags from: for each device prompt with a
+// row on view, the device's name and every row of the prompt -- its top `y`, the
+// `free` x after its last character, and whether it is `shown` -- the same for
+// the line `below` it (null when there is none), with the `right` end of the
+// rows and their `height`, all in this item's pixels. QML sets a tag at the
+// right end of the first row with room for it, else of the line below, else of
+// the last row, as it alone knows how wide the tag is; the rows that are not
+// shown keep that choice from changing as the prompt scrolls.
+void TerminalDisplay::updatePromptTags()
+{
+    QVariantList tags;
+    if (_screenWindow && _screenWindow->screen() && _promptTagFinder.hasDeviceSources()) {
+        const int top = _screenWindow->currentLine();
+        _promptTagFinder.scan(_screenWindow->screen(), qMax(0, top - PromptTagFinder::kMaxPromptRows));
+        const QPoint origin = contentsRect().topLeft();
+        const int columns = qMax(1, qMin(_columns, _screenWindow->windowColumns()));
+        const int right = origin.x() + _leftMargin + columns * _fontWidth;
+        for (const PromptTag &tag : _promptTagFinder.tags()) {
+            const int first = tag.line - top;
+            if (first + int(tag.ends.size()) <= 0 || first >= _usedLines)
+                continue;   // no row of it on view
+            QVariantList rows;
+            for (int i = 0; i < tag.ends.size(); ++i) {
+                const int row = first + i;
+                rows.append(QVariantMap{
+                    {QStringLiteral("y"), origin.y() + _topMargin + row * _fontHeight},
+                    {QStringLiteral("free"), origin.x() + _leftMargin + qMin(tag.ends[i], columns) * _fontWidth},
+                    {QStringLiteral("shown"), row >= 0 && row < _usedLines},
+                });
+            }
+            QVariant below;   // the line under the prompt, for a tag none of its rows has room for
+            if (tag.below >= 0) {
+                const int row = first + int(tag.ends.size());
+                below = QVariantMap{
+                    {QStringLiteral("y"), origin.y() + _topMargin + row * _fontHeight},
+                    {QStringLiteral("free"), origin.x() + _leftMargin + qMin(tag.below, columns) * _fontWidth},
+                    {QStringLiteral("shown"), row >= 0 && row < _usedLines},
+                };
+            }
+            tags.append(QVariantMap{
+                {QStringLiteral("name"), tag.deviceName},
+                {QStringLiteral("rows"), rows},
+                {QStringLiteral("below"), below},
+                {QStringLiteral("right"), right},
+                {QStringLiteral("height"), _fontHeight},
+            });
+        }
+    }
+    if (tags != _promptTags) {
+        _promptTags = tags;
+        emit promptTagsChanged();
     }
 }
 

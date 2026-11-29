@@ -130,6 +130,10 @@ public:
     void sendDisconnectClient(int clientFd);
     void sendPairedDevicesRequest();
     void sendRevokeDevice(const QString &deviceId);
+    /// The name the person gives a paired device on this Mac (MSG_DEVICE_RENAME),
+    /// as the daemon takes it (auth_custom_name_valid); empty gives it back its
+    /// own. The daemon answers with the paired devices again.
+    void sendDeviceRename(const QString &deviceId, const QString &name);
     void sendColorScheme(const QByteArray &uuid, const QByteArray &colorData);
     void sendFontInfo(const QByteArray &uuid, const QByteArray &fontData);
     void sendFontData(const QByteArray &uuid, const QByteArray &fontData);
@@ -396,6 +400,10 @@ signals:
     void pairingCodeReceived(const QString &code, qint64 expiresAt);
     void remoteStatusReceived(bool enabled, int remoteClientCount);
     void remoteClientsReceived(const QVariantList &clients);
+    /// Each as {deviceId, deviceName -- the name the Mac shows --, ownName -- the
+    /// one the device gave itself --, customName -- the one the person gave it
+    /// on this Mac, empty for none --, pairedAt, lastSeen, connected,
+    /// connectedSince, attachedSessions, fd}.
     void pairedDevicesReceived(const QVariantList &devices);
     /// Follows every pairedDevicesReceived: how far the daemon's saved list
     /// lags it. `state` is a PairedStoreState, `error` why the last save failed

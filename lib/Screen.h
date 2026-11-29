@@ -397,6 +397,16 @@ public:
     void getImage( Character* dest , int size , int startLine , int endLine ) const;
 
     /**
+     * Copies the first @p count characters of line @p line, numbered as
+     * getImage() numbers them (history first, then the screen), into @p dest,
+     * as they are stored: without getImage()'s selection, reverse-screen or
+     * cursor marks. Cells past the line's end are default characters. It reads
+     * only those cells, so a caller looking at the start of many lines does not
+     * copy whole rows.
+     */
+    void getLineStart( Character* dest , int count , int line ) const;
+
+    /**
      * Returns the additional attributes associated with lines in the image.
      * The most important attribute is LINE_WRAPPED which specifies that the
      * line is wrapped,

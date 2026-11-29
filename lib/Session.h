@@ -31,6 +31,7 @@
 #include <QElapsedTimer>
 
 #include "PtyInterface.h"
+#include "PromptSourceTags.h"
 #include "Emulation.h"
 #include "History.h"
 #include "ProcessInfo.h"
@@ -473,6 +474,12 @@ public:
     QString remoteControllerName() const;
 
     /**
+     * Returns who typed the prompts Claude Code was given in this session,
+     * oldest first, as the daemon keeps them; empty without a daemon session.
+     */
+    QVector<PromptSource> promptSources() const;
+
+    /**
      * Sends a session-scoped restore-control request to the daemon.
      */
     void restoreSessionControl();
@@ -734,6 +741,7 @@ signals:
     void fontDataRequested(const QString &fontName);
 
     void remoteControlChanged(bool remoteOwns, const QString &deviceName);
+    void promptSourcesChanged();
 
     void silence();
     void activity();

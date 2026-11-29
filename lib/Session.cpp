@@ -364,6 +364,8 @@ void Session::_connectPtySignals()
                 this, &Session::fontDataRequested);
         connect(ppty, &PersistentPty::remoteControlChanged,
                 this, &Session::remoteControlChanged);
+        connect(ppty, &PersistentPty::promptSourcesChanged,
+                this, &Session::promptSourcesChanged);
         // Suppress primary-screen HistoryScroll growth during MSG_REPLAY_DATA
         // replay. The daemon's byte ring contains interleaved
         // \e[?1049h/\e[?1049l from TUI cycles (Claude CLI, vim, etc.); without
@@ -1894,6 +1896,12 @@ QString Session::remoteControllerName() const
 {
     auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
     return ppty ? ppty->remoteControllerName() : QString();
+}
+
+QVector<PromptSource> Session::promptSources() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return ppty ? ppty->promptSources() : QVector<PromptSource>();
 }
 
 void Session::restoreSessionControl()

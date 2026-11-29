@@ -43,6 +43,7 @@
 // Konsole
 #include "Filter.h"
 #include "Character.h"
+#include "PromptSourceTags.h"
 #include "qtermwidget.h"
 //#include "konsole_export.h"
 #define KONSOLEPRIVATE_EXPORT
@@ -145,6 +146,13 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(bool antialiasText        READ antialias       WRITE setAntialias)
    Q_PROPERTY(QStringList availableColorSchemes READ availableColorSchemes NOTIFY availableColorSchemesChanged)
    Q_PROPERTY(bool useFBORendering      READ useFBORendering WRITE setUseFBORendering)
+   // The prompts a paired device typed to Claude Code, where they are on view:
+   // what the "from <device>" tags are drawn from (see updatePromptTags()).
+   Q_PROPERTY(QVariantList promptTags   READ promptTags                           NOTIFY promptTagsChanged       )
+   // The colours of text that has none of its own, for something drawn over
+   // the text to look like it.
+   Q_PROPERTY(QColor plainForegroundColor READ plainForegroundColor               NOTIFY plainColorsChanged      )
+   Q_PROPERTY(QColor plainBackgroundColor READ plainBackgroundColor               NOTIFY plainColorsChanged      )
 
 public:
     /** Constructs a new terminal display widget with the specified parent. */
@@ -801,6 +809,8 @@ signals:
     void cursorCharacterChanged();
     void sessionSizeActiveChanged();
     void backgroundSizeActiveChanged();
+    void promptTagsChanged();
+    void plainColorsChanged();
 
 protected:
     bool event( QEvent * ) override;
@@ -1196,6 +1206,15 @@ private:
     // run early whenever a consumer needs fresh hotspots.
     QTimer* _filterUpdateTimer;
 
+    // Where the prompts a paired device typed to Claude Code are drawn. Found
+    // again at the end of every updateImage(), with what the history held kept
+    // between finds, so a tag moves with its prompt in the same frame. Nothing
+    // is read while the session's prompts include no device's.
+    PromptTagFinder _promptTagFinder;
+    QVariantList _promptTags;   // see promptTags()
+    void takePromptSources();
+    void updatePromptTags();
+
     // Coalesces rapid SCROLL ticks. scrollBarPositionChanged() always lands the
     // model at the final position (scrollTo); during a trackpad/wheel fling many
     // valueChanged() ticks fire per displayed frame, so instead of running a full
@@ -1384,6 +1403,10 @@ private:
 
     void setSession(KSession *session);
     KSession* getSession();
+
+    QVariantList promptTags() const { return _promptTags; }
+    QColor plainForegroundColor() const { return _colorTable[DEFAULT_FORE_COLOR].color; }
+    QColor plainBackgroundColor() const { return _colorTable[DEFAULT_BACK_COLOR].color; }
 
     QSize getTerminalSize();
     bool sessionSizeActive() const { return _sessionSizeActive; }

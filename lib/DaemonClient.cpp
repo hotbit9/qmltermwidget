@@ -44,7 +44,7 @@ namespace Konsole {
 static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
-    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE;
+    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE | CAP2_PROMPT_SOURCE;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B vlen][version][TLV items]
@@ -838,6 +838,26 @@ void DaemonClient::sendRevokeDevice(const QString &deviceId)
     write_string(p, idUtf8.constData(), static_cast<size_t>(idUtf8.size()));
 
     _sendRawMessage(MSG_REVOKE_DEVICE,
+                    reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+}
+
+void DaemonClient::sendDeviceRename(const QString &deviceId, const QString &name)
+{
+    if (!isConnected()) return;
+
+    // [2B+device_id][2B+name]. The daemon takes a name of at most
+    // PAIRED_DEVICE_NAME_MAX bytes and drops a longer one whole.
+    const QByteArray idUtf8 = deviceId.toUtf8();
+    const QByteArray nameUtf8 = name.toUtf8();
+    if (nameUtf8.size() > qsizetype(PAIRED_DEVICE_NAME_MAX)) return;
+    QByteArray payload;
+    payload.resize(2 + idUtf8.size() + 2 + nameUtf8.size());
+    uint8_t *p = reinterpret_cast<uint8_t *>(payload.data());
+    p += write_string(p, idUtf8.constData(), static_cast<size_t>(idUtf8.size()));
+    write_string(p, nameUtf8.constData(), static_cast<size_t>(nameUtf8.size()));
+
+    _sendRawMessage(MSG_DEVICE_RENAME,
                     reinterpret_cast<const uint8_t *>(payload.constData()),
                     static_cast<uint32_t>(payload.size()));
 }
@@ -2308,7 +2328,10 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
 
     case MSG_PAIRED_DEVICES: {
         // [2B count][per device: 2B+device_id, 2B+device_name, 8B paired_at, 8B last_seen,
-        //   1B connected, 8B connected_since, 2B attached_sessions, 4B fd]
+        //   1B connected, 8B connected_since, 2B attached_sessions, 4B fd, 2B+custom_name]
+        // device_name is the name the device gave itself, custom_name the one the
+        // person gave it on this Mac (empty: none); deviceName below is the one
+        // the Mac shows, as the daemon does (auth_display_name).
         if (len < 2) break;
         uint16_t count = read_u16_le(payload);
         size_t pos = 2;
@@ -2322,7 +2345,8 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             pos += consumed;
 
             if (!read_string(payload + pos, len - pos, &str, &slen, &consumed)) break;
-            entry[QStringLiteral("deviceName")] = QString::fromUtf8(str, slen);
+            const QString ownName = QString::fromUtf8(str, slen);
+            entry[QStringLiteral("ownName")] = ownName;
             pos += consumed;
 
             if (pos + 31 > len) break;  // 8+8+1+8+2+4 = 31
@@ -2337,6 +2361,12 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             pos += 2;
             entry[QStringLiteral("fd")] = static_cast<int>(read_u32_le(payload + pos));
             pos += 4;
+
+            if (!read_string(payload + pos, len - pos, &str, &slen, &consumed)) break;
+            const QString customName = QString::fromUtf8(str, slen);
+            entry[QStringLiteral("customName")] = customName;
+            entry[QStringLiteral("deviceName")] = customName.isEmpty() ? ownName : customName;
+            pos += consumed;
 
             devices.append(entry);
         }
@@ -3138,6 +3168,53 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         emit sessionTurn(QString::fromLatin1(reinterpret_cast<const char *>(payload),
                                              static_cast<int>(SESSION_ID_LEN)),
                          payload[SESSION_ID_LEN] == 1);
+        break;
+    }
+
+    case MSG_PROMPT_SOURCE: {
+        // [36B session_id][1B op][2B count], then each prompt
+        // [4B seq][8B unix_ms][1B flags][1B name_len][name][2B text_len][text],
+        // from a daemon that granted CAP2_PROMPT_SOURCE only; seq and unix_ms
+        // are skipped, as nothing here goes by them. All of it is checked
+        // before any of it is taken: a list cut short is not the list.
+        if (!(_capabilities2 & CAP2_PROMPT_SOURCE)) break;
+        const uint8_t op = len >= PROMPT_SOURCE_FIXED ? payload[SESSION_ID_LEN] : 0;
+        const uint16_t count = len >= PROMPT_SOURCE_FIXED ? read_u16_le(payload + SESSION_ID_LEN + 1) : 0;
+        bool good = (op == PROMPT_SOURCE_LIST || (op == PROMPT_SOURCE_ADD && count == 1)) &&
+                    count <= PROMPT_SOURCE_MAX;
+        QVector<PromptSource> sources;
+        uint32_t at = PROMPT_SOURCE_FIXED;
+        for (uint16_t i = 0; good && i < count; ++i) {
+            const uint8_t *entry = payload + at;
+            good = len - at >= PROMPT_SOURCE_ENTRY_FIXED && !(entry[12] & ~PROMPT_SOURCE_FLAGS_ALL) &&
+                   entry[13] <= PROMPT_SOURCE_NAME_MAX && len - at >= PROMPT_SOURCE_ENTRY_FIXED + entry[13];
+            if (!good) break;
+            const uint8_t nameLen = entry[13];
+            const uint16_t textLen = read_u16_le(entry + 14 + nameLen);
+            good = textLen <= PROMPT_SOURCE_TEXT_MAX && len - at >= PROMPT_SOURCE_ENTRY_FIXED + nameLen + textLen;
+            if (!good) break;
+            PromptSource source;
+            source.fromDevice = (entry[12] & PROMPT_FROM_DEVICE) != 0;
+            source.whole = (entry[12] & PROMPT_TEXT_WHOLE) != 0;
+            if (source.fromDevice) {
+                // Shown as plain text, on one line: no control character stays in it.
+                QString name = QString::fromUtf8(reinterpret_cast<const char *>(entry + 14), nameLen);
+                for (QChar &c : name)
+                    if (c.category() == QChar::Other_Control || c == QChar::LineSeparator ||
+                        c == QChar::ParagraphSeparator)
+                        c = QLatin1Char(' ');
+                source.deviceName = name.trimmed();
+            }
+            source.text = QString::fromUtf8(reinterpret_cast<const char *>(entry + 16 + nameLen), textLen);
+            sources.append(source);
+            at += PROMPT_SOURCE_ENTRY_FIXED + nameLen + textLen;
+        }
+        if (!good || at != len) {
+            qWarning() << "DaemonClient: PROMPT_SOURCE payload is malformed";
+            break;
+        }
+        if (PersistentPty *pty = _findSession(payload, len))
+            pty->handlePromptSources(op == PROMPT_SOURCE_LIST, sources);
         break;
     }
 
