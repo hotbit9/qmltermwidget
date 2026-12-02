@@ -31,6 +31,7 @@
 
 // Konsole
 #include "Session.h"
+#include "AutoAnswerDetector.h"   // ClaudeTrustState, held by value
 
 class QTimer;
 
@@ -339,6 +340,14 @@ public:
      * injection is recorded to a durable audit log.
      */
     Q_INVOKABLE void setAutoAnswerEnabled(bool enabled);
+
+    /**
+     * Konsole::setAutoAnswerClaudeTrust changed: forget what this session's
+     * trust answer kept (a box latched, a key waiting for its look) and, when
+     * switched on, look at the screen once for a question already waiting.
+     * Not for QML.
+     */
+    void claudeTrustSwitched(bool on);
 
     /**
      * Leave a program's repaint out of history (Emulation::setSkipRepaintedHistory):
@@ -726,6 +735,26 @@ private:
     // The visible rows as a tool reading the tab gets them, joined by newlines;
     // the rows themselves and the cursor's row too when asked for.
     QString aaScreenText(QStringList *rows = nullptr, int *cursorRow = nullptr);
+
+    /// Claude Code's folder-trust question, answered "Yes, I trust this folder"
+    /// in this tab while Konsole::setAutoAnswerClaudeTrust is on, whatever
+    /// m_autoAnswerEnabled says: a Down, then Return once the look after it
+    /// shows the pointer moved. Its own debounce and latch, apart from the
+    /// permission prompts'; every decision is Konsole::claudeTrustStep's.
+    void runClaudeTrustScan();
+    /// Look at the screen for the trust question once output has settled
+    /// (m_trustDebounce, then runClaudeTrustScan): on every block of output
+    /// while the switch is on.
+    void lookForClaudeTrust();
+    /// The same, `ms` from now, while the switch is still on.
+    void lookForClaudeTrustIn(qint64 ms);
+    QTimer *m_trustDebounce = nullptr;
+    /// The person's last key in this tab on this Mac (outputFromKeypressEvent),
+    /// on the trust answer's monotonic clock (aaTrustClockMs); 0 for none.
+    qint64  m_trustTypedMs = 0;
+    /// What claudeTrustStep keeps between looks: the box latched, the key
+    /// waiting for the look after it, the looks taken again for the foreground.
+    Konsole::ClaudeTrustState m_trust;
 
 };
 

@@ -272,6 +272,13 @@ public:
   bool programAlternateScreen() const;
 
   /**
+   * Whether the program asked for application cursor keys (DECCKM, CSI ? 1 h):
+   * the cursor keys then send "ESC O A".."ESC O D" rather than "ESC [ A"..
+   * "ESC [ D". For input sent without a key event (auto-answer's keys).
+   */
+  virtual bool programAppCursorKeys() const { return false; }
+
+  /**
    * Toggle Screen::setSuppressHistoryGrowth() on the **primary** screen
    * (_screen[0]). Used by Session during MSG_REPLAY_DATA replay on daemon
    * reconnect: the daemon's byte ring contains interleaved

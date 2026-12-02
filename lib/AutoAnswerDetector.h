@@ -53,6 +53,10 @@
 // find_prompt and question_contains from shared/prompt_block.cpp, the same code
 // the daemon answers listed questions with, and the answer is Enter on the
 // option the pointer already rests on, which has to be option 1.
+//
+// A third path answers one question only, Claude Code's folder trust, whose
+// answer is not option 1: detectClaudeTrustPrompt and claudeTrustStep, for
+// KSession::runClaudeTrustScan, under a switch of its own.
 
 #ifndef CRT_AUTOANSWER_DETECTOR_H
 #define CRT_AUTOANSWER_DETECTOR_H
@@ -241,6 +245,115 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
 // while a "1" for Claude Code in the tab holds its one-shot latch, and lets the
 // latch go. Side-effect free.
 bool autoAnswerQuestionGone(const QVector<QString> &rows);
+
+/// How long a tab's output has to be still before KSession looks at its screen:
+/// a box is drawn in a burst, then the screen is quiet (the session daemon
+/// waits the same).
+constexpr int kAutoAnswerSettleMs = 400;
+/// A session the daemon keeps learns its foreground program up to two seconds
+/// late, and a question can come as its program starts: while the foreground is
+/// not yet known to be an AI, a look is taken again this many times, this far
+/// apart, unless output starts a fresh one first.
+constexpr int kAutoAnswerFgRetries = 3;
+constexpr int kAutoAnswerFgRetryMs = 1000;
+
+/// Whether Claude Code's folder-trust question is answered "Yes, I trust this
+/// folder" in every tab, those the person opened included, whether or not
+/// auto-approve is on: Settings > AI, off as shipped. Process-global like the
+/// MCP switch; switching it on has every session look at its screen once, for a
+/// question already waiting. Defined in ksession.cpp, beside the sessions it
+/// looks in (KSession::runClaudeTrustScan).
+void setAutoAnswerClaudeTrust(bool on);
+
+/// Claude Code's folder-trust question, as read off the visible grid. Its two
+/// options carry no numbers, the pointer opens on "No, exit", and the dialog
+/// takes no printable key (2.1.332's TrustDialog: hideIndexes, focus "cancel",
+/// disablePrintableKeybindings), so the answer is a Down and then, once a later
+/// look shows the pointer moved to "Yes, I trust this folder", Return.
+struct ClaudeTrustMatch {
+    bool    shown       = false;  // a row starts with the question
+    bool    matched     = false;  // the whole box, drawn for a folder that sets up nothing of its own
+    bool    onYes       = false;  // matched: the pointer is on "Yes, I trust this folder", not on "No, exit"
+    int     questionRow = -1;
+    int     lastRow     = -1;     // matched: the footer's row
+    quint32 hash        = 0;      // matched: the box's ink without its pointer, the same whichever option it points at and however wide it is drawn
+    QString failReason;           // shown, not matched: the first part not as Claude Code draws it
+};
+
+/// Look for the trust question on the emulator's visible rows (as
+/// detectAutoAnswerPrompt takes them). A match needs every part of the box as
+/// Claude Code 2.1.318 draws it and 2.1.332 still words it: the "Accessing
+/// workspace:" title above the question; between the question and the options
+/// nothing but the question, "Claude Code'll be able to read, edit, and execute
+/// files here." (with the home folder's added sentence or without) and
+/// "Security guide" -- so a box that lists hooks, MCP servers, approved tools or
+/// other settings of the folder's own does not match; exactly "No, exit" then
+/// "Yes, I trust this folder", in one column, the pointer on one of them; and
+/// the key hints under them as the last row with ink on screen. The bottom-most
+/// question is the one read. Side-effect free.
+ClaudeTrustMatch detectClaudeTrustPrompt(const QVector<QString> &rows);
+
+/// The person's keys in a tab leave its trust question to them this long: the
+/// same quiet the session daemon keeps after the person's last key before it
+/// types into a tab.
+constexpr qint64 kClaudeTrustTypingMs = 3000;
+/// The look that checks a Down (or an Up) comes kAutoAnswerSettleMs after the
+/// redraw the key causes. One later than this is not about the screen the key
+/// was sent to.
+constexpr qint64 kClaudeTrustStepMs = 2000;
+
+/// What KSession keeps between looks at one tab's trust question. Times are ms
+/// on a monotonic clock, never 0, which stands for none.
+struct ClaudeTrustState {
+    quint32 hash      = 0;      // the box answered or left to the person (ClaudeTrustMatch::hash): not acted on again until a look finds no trust question on screen. 0 for none
+    qint64  keyAt     = 0;      // when the Down -- or the Up after a decline -- went to the box `hash`; 0 while no key waits for the look after it
+    bool    keyUp     = false;  // keyAt: that key was the Up
+    QString upAfter;            // keyUp: the decline the Up was sent after
+    int     fgRetries = 0;      // looks taken again while the foreground was not yet known to be Claude Code; reset by output
+};
+
+/// One look at a tab's screen, as claudeTrustStep takes it.
+struct ClaudeTrustLook {
+    ClaudeTrustMatch box;               // detectClaudeTrustPrompt of the visible rows
+    bool             cursorAtBox = false;  // box.matched: autoAnswerCursorAtPrompt over its rows (not in a remote login)
+    bool             claudeInTab = false;  // the foreground program is Claude Code, in this tab
+    qint64           now         = 0;      // the time of the look
+    qint64           typedAt     = 0;      // the person's last key in this tab on this Mac; 0 for none
+};
+
+/// What to do after a look. KSession carries it out and keeps `next`.
+struct ClaudeTrustStep {
+    enum Action {
+        None,     // nothing
+        Wait,     // look again `waitMs` from now
+        Down,     // send a Down: the pointer opens on "No, exit"
+        Up,       // send an Up, putting back the pointer the Down moved, and log `reason` as a decline
+        Return,   // send Return: the pointer was seen moved onto "Yes, I trust this folder"
+        Decline,  // log `reason`; the box is the person's
+    };
+    Action           action = None;
+    qint64           waitMs = 0;
+    QString          reason;
+    ClaudeTrustState next;
+};
+
+/// The trust answer's every decision, from the state kept and one look, so that
+/// it can be tested apart from a terminal. A box is answered once (the latch,
+/// `hash`, let go when a look finds no trust question): with Claude Code in the
+/// tab, the cursor at the box, the pointer on "No, exit" and no key of the
+/// person's for kClaudeTrustTypingMs, a Down; then Return once a look within
+/// kClaudeTrustStepMs of it shows the same box with the pointer on the yes and
+/// no key of the person's since. A look in that time that finds the pointer not
+/// moved yet looks again once the time is up. Any other end leaves the box to
+/// the person; one with the pointer on the yes and no key of the person's since
+/// the Down gets one Up, and the look after it checks the pointer went back.
+/// Side-effect free.
+ClaudeTrustStep claudeTrustStep(const ClaudeTrustState &state, const ClaudeTrustLook &look);
+
+/// The bytes a Down (or, `up`, an Up) key sends, as the keyboard translator
+/// sends them for the cursor-key mode the program set (DECCKM): "ESC O B" in
+/// application mode, "ESC [ B" in normal mode.
+QString claudeTrustKey(bool up, bool appCursorKeys);
 
 } // namespace Konsole
 

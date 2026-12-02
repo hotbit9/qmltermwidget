@@ -89,6 +89,7 @@ public:
   void clearEntireScreen() override;
   void reset() override;
   char eraseChar() const override;
+  bool programAppCursorKeys() const override { return _currentModes.mode[MODE_AppCuKeys]; }
 
   // Cancels the 20ms OSC title debounce timer and drops any pending updates.
   void discardPendingTitleUpdates();

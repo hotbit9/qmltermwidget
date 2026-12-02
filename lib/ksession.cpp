@@ -37,6 +37,7 @@
 #include <QTimer>
 #include <QDir>        // auto-answer audit-log path resolution
 #include <QDateTime>   // auto-answer audit-log timestamps
+#include <QElapsedTimer>   // the trust answer's clock
 
 // Konsole
 #include "KeyboardTranslator.h"
@@ -58,6 +59,34 @@ static QString resolveFontSourcePath(const QString &fontSource)
     if (fontSource.startsWith(QStringLiteral(":/")) || fontSource.startsWith(QStringLiteral("/")))
         return fontSource;
     return QStringLiteral(":/") + fontSource;
+}
+
+// The switch for Claude Code's folder-trust answer (Konsole::setAutoAnswerClaudeTrust,
+// KSession::runClaudeTrustScan), process-global like the MCP one; and every
+// session, for switching it on to have each look at its screen.
+static bool &aaClaudeTrust()
+{
+    static bool on = false;
+    return on;
+}
+
+static QSet<KSession *> &aaTrustSessions()
+{
+    static QSet<KSession *> sessions;
+    return sessions;
+}
+
+// The trust answer's clock (Konsole::ClaudeTrustState): milliseconds on a
+// monotonic clock, so a change of the wall clock cannot stretch or shrink its
+// windows; never 0, which stands for none there.
+static qint64 aaTrustClockMs()
+{
+    static const QElapsedTimer clock = [] {
+        QElapsedTimer t;
+        t.start();
+        return t;
+    }();
+    return clock.elapsed() + 1;
 }
 
 KSession::KSession(QObject *parent) :
@@ -90,6 +119,25 @@ KSession::KSession(QObject *parent) :
     if (m_session && m_session->emulation()) {
         connect(m_session->emulation(), &Konsole::Emulation::programAlternateScreenChanged,
                 this, [this](bool) { sendSessionRuntimeState(); });
+    }
+
+    // Claude Code's folder-trust question, answered in every tab while its switch
+    // is on (runClaudeTrustScan): looked for once output settles, held off by the
+    // person's keys here. Connected whatever the switch says: with it off, a block
+    // of output costs one test of it, and a key one clock read.
+    aaTrustSessions().insert(this);
+    if (m_session && m_session->emulation()) {
+        connect(m_session->emulation(), &Konsole::Emulation::outputChanged, this, [this]() {
+            if (!aaClaudeTrust())
+                return;
+            m_trust.fgRetries = 0;
+            lookForClaudeTrust();
+        });
+        // Input sent from this Mac (keys, and lines the app types for the
+        // person); auto-answer's sendTextSynthetic does not emit it.
+        connect(m_session->emulation(), &Konsole::Emulation::outputFromKeypressEvent, this, [this]() {
+            m_trustTypedMs = aaTrustClockMs();
+        });
     }
     connect(m_session, &Konsole::Session::sessionIdChanged, this, [this]() {
         // Distinguish a REPLACEMENT from a reattach. On daemon disconnect
@@ -411,6 +459,7 @@ KSession::KSession(QObject *parent) :
 
 KSession::~KSession()
 {
+    aaTrustSessions().remove(this);
     if (m_session) {
         // Do NOT call m_session->close() here — the PersistentPty destructor
         // sends DETACH, allowing daemon sessions to survive for reattachment.
@@ -1705,22 +1754,38 @@ void KSession::aaDeclineLog(const QString &key, const QString &line)
     f.write(rec.toUtf8()); f.write("\n"); f.close();
 }
 
-static void aaAuditLog(const QString &sess, const QString &variantId,
-                       const QString &opt1Label, bool remote)
+// One line of the audit log: "<iso-time> session=<8|none|all> <what>". Every
+// record below is written by it.
+static void aaAuditWrite(const QString &sess, const QString &what)
 {
     QFile f;
     if (!aaOpenAudit(f))
         return;
     QString rec = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
     rec += QStringLiteral(" session=") + (sess.isEmpty() ? QStringLiteral("none") : sess);
-    if (remote)
-        rec += QStringLiteral(" ai=remote");
-    rec += QStringLiteral(" variant=")  + variantId;
-    rec += QStringLiteral(" opt1=\"")   + opt1Label + QLatin1Char('"');
-    rec += QStringLiteral(" sent=\"1\"");
+    rec += QLatin1Char(' ') + what;
     f.write(rec.toUtf8());
     f.write("\n");
     f.close();
+}
+
+// A switch's change: "<iso-time> session=<8|all> STATE <name>=<0|1>".
+static void aaAuditState(const QString &sess, const char *name, bool on)
+{
+    aaAuditWrite(sess, QStringLiteral("STATE ") + QLatin1String(name) + QLatin1Char('=')
+                           + (on ? QLatin1Char('1') : QLatin1Char('0')));
+}
+
+static void aaAuditLog(const QString &sess, const QString &variantId,
+                       const QString &opt1Label, bool remote)
+{
+    QString what;
+    if (remote)
+        what += QStringLiteral("ai=remote ");
+    what += QStringLiteral("variant=")  + variantId;
+    what += QStringLiteral(" opt1=\"")  + opt1Label + QLatin1Char('"');
+    what += QStringLiteral(" sent=\"1\"");
+    aaAuditWrite(sess, what);
 }
 
 // The same record for the prompt path (the AI programs other than Claude Code):
@@ -1729,18 +1794,19 @@ static void aaAuditLog(const QString &sess, const QString &variantId,
 static void aaAuditPromptLog(const QString &sess, const QString &aiName,
                              const QString &phraseId, const QString &opt1Label)
 {
-    QFile f;
-    if (!aaOpenAudit(f))
-        return;
-    QString rec = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-    rec += QStringLiteral(" session=") + (sess.isEmpty() ? QStringLiteral("none") : sess);
-    rec += QStringLiteral(" ai=")      + aiName;
-    rec += QStringLiteral(" phrase=")  + phraseId;
-    rec += QStringLiteral(" opt1=\"")  + opt1Label + QLatin1Char('"');
-    rec += QStringLiteral(" sent=\"Enter\"");
-    f.write(rec.toUtf8());
-    f.write("\n");
-    f.close();
+    QString what = QStringLiteral("ai=") + aiName;
+    what += QStringLiteral(" phrase=")  + phraseId;
+    what += QStringLiteral(" opt1=\"")  + opt1Label + QLatin1Char('"');
+    what += QStringLiteral(" sent=\"Enter\"");
+    aaAuditWrite(sess, what);
+}
+
+// The record for Claude Code's folder-trust question (runClaudeTrustScan),
+// written once Return has gone:
+//   "<iso-time> session=<8> variant=claude.trust answer=\"Yes, I trust this folder\" sent=\"Down,Enter\""
+static void aaAuditTrustLog(const QString &sess)
+{
+    aaAuditWrite(sess, QStringLiteral("variant=claude.trust answer=\"Yes, I trust this folder\" sent=\"Down,Enter\""));
 }
 
 void KSession::setAutoAnswerEnabled(bool enabled)
@@ -1750,16 +1816,8 @@ void KSession::setAutoAnswerEnabled(bool enabled)
     // looks identical to "no prompts appeared" -- which is precisely how an
     // un-armed tab went undiagnosed. One line per toggle costs nothing and makes
     // "was this session ever armed?" answerable from the same file.
-    if (m_autoAnswerEnabled != enabled) {
-        const QString sess = m_session ? m_session->daemonSessionId().left(8) : QString();
-        QFile f;
-        if (aaOpenAudit(f)) {
-            QString rec = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-            rec += QStringLiteral(" session=") + (sess.isEmpty() ? QStringLiteral("none") : sess);
-            rec += QStringLiteral(" STATE enabled=") + (enabled ? QStringLiteral("1") : QStringLiteral("0"));
-            f.write(rec.toUtf8()); f.write("\n"); f.close();
-        }
-    }
+    if (m_autoAnswerEnabled != enabled)
+        aaAuditState(m_session ? m_session->daemonSessionId().left(8) : QString(), "enabled", enabled);
     if (m_autoAnswerEnabled == enabled) {
         return;
     }
@@ -1771,7 +1829,7 @@ void KSession::setAutoAnswerEnabled(bool enabled)
             m_autoAnswerDebounce->setSingleShot(true);
             // ~400 ms settle: the box renders in a burst then goes quiet, so we
             // scan once output stops (mirrors the daemon's own settle window).
-            m_autoAnswerDebounce->setInterval(400);
+            m_autoAnswerDebounce->setInterval(Konsole::kAutoAnswerSettleMs);
             connect(m_autoAnswerDebounce, &QTimer::timeout,
                     this, &KSession::runAutoAnswerScan);
         }
@@ -1896,9 +1954,9 @@ void KSession::runAutoAnswerScan()
             m_aaLatchHash = 0;
             m_aaLatchSignature.clear();
         }
-        if (m_aaFgRetries < 3) {
+        if (m_aaFgRetries < Konsole::kAutoAnswerFgRetries) {
             ++m_aaFgRetries;
-            QTimer::singleShot(1000, this, [this]() {
+            QTimer::singleShot(Konsole::kAutoAnswerFgRetryMs, this, [this]() {
                 if (m_autoAnswerEnabled && m_autoAnswerDebounce)
                     m_autoAnswerDebounce->start();
             });
@@ -2210,4 +2268,119 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
     // path sends its "1": no scroll side effect for a person reading history.
     m_session->sendTextSynthetic(QStringLiteral("\r"));
     aaAuditPromptLog(m_session->daemonSessionId().left(8), aiName, m.phraseId, m.option);
+}
+// ---------------------------------------------------------------------------
+// Claude Code's folder-trust question, answered "Yes, I trust this folder" in
+// every tab while Settings > AI says so -- those the person opened included,
+// whatever auto-approve is set to. Its pointer opens on "No, exit" and the
+// dialog takes no digit, so the answer is two keys: a Down, and Return only
+// once the look after the Down shows the pointer moved onto the yes. Every
+// decision is Konsole::claudeTrustStep's; this only looks and carries it out.
+// ---------------------------------------------------------------------------
+
+void Konsole::setAutoAnswerClaudeTrust(bool on)
+{
+    if (aaClaudeTrust() == on)
+        return;
+    aaClaudeTrust() = on;
+    // One line per change, as setAutoAnswerEnabled writes for a tab: with the
+    // switch off nothing else is written, which reads the same as no question.
+    // The switch is every session's, hence "all".
+    aaAuditState(QStringLiteral("all"), "claudeTrust", on);
+    // What a session kept from before is stale either way: a box latched before
+    // the switch went off would not be answered once it is on again, and a key
+    // waiting for its look would be judged by a window long gone.
+    for (KSession *session : aaTrustSessions())
+        session->claudeTrustSwitched(on);
+}
+
+void KSession::claudeTrustSwitched(bool on)
+{
+    m_trust = Konsole::ClaudeTrustState();
+    if (m_trustDebounce)
+        m_trustDebounce->stop();
+    // A question already waiting brings no output to start a look: look once now.
+    if (on)
+        lookForClaudeTrust();
+}
+
+void KSession::lookForClaudeTrust()
+{
+    if (!m_trustDebounce) {
+        m_trustDebounce = new QTimer(this);
+        m_trustDebounce->setSingleShot(true);
+        // As runAutoAnswerScan's: the box is drawn in a burst, then the screen is still.
+        m_trustDebounce->setInterval(Konsole::kAutoAnswerSettleMs);
+        connect(m_trustDebounce, &QTimer::timeout, this, &KSession::runClaudeTrustScan);
+    }
+    m_trustDebounce->start();
+}
+
+void KSession::lookForClaudeTrustIn(qint64 ms)
+{
+    QTimer::singleShot(int(qMax<qint64>(ms, 0)), this, [this]() {
+        if (aaClaudeTrust())
+            lookForClaudeTrust();
+    });
+}
+
+void KSession::runClaudeTrustScan()
+{
+    if (!aaClaudeTrust() || !m_session || !m_session->emulation())
+        return;
+
+    QVector<QString> rows;
+    int curRow = -1, curCol = -1;
+    m_session->emulation()->currentScreenSnapshot(rows, curRow, curCol);
+    if (rows.isEmpty())
+        return;
+
+    Konsole::ClaudeTrustLook look;
+    look.box = Konsole::detectClaudeTrustPrompt(rows);
+    look.cursorAtBox = look.box.matched
+                       && Konsole::autoAnswerCursorAtPrompt(rows, look.box.questionRow, look.box.lastRow,
+                                                            curRow, false);
+    const Konsole::AutoAnswerAi *ai = Konsole::autoAnswerAiOfProgram(m_session->foregroundProgram());
+    look.claudeInTab = ai && ai->claude;
+    look.now = aaTrustClockMs();
+    look.typedAt = m_trustTypedMs;
+
+    const Konsole::ClaudeTrustStep step = Konsole::claudeTrustStep(m_trust, look);
+    m_trust = step.next;
+
+    // Reasons only, as every decline line: no screen text.
+    const auto decline = [this](const QString &why) {
+        aaDeclineLog(QStringLiteral("trust|") + why,
+                     QStringLiteral("DECLINE reason=") + why + QStringLiteral(" variant=claude.trust"));
+    };
+    // The cursor keys as the program asked for them: Claude Code leaves them in
+    // normal mode (no DECCKM in the captured output), but the bytes follow the
+    // mode it set, as a key pressed here would.
+    const bool appCursorKeys = m_session->emulation()->programAppCursorKeys();
+    switch (step.action) {
+    case Konsole::ClaudeTrustStep::None:
+        return;
+    case Konsole::ClaudeTrustStep::Wait:
+        lookForClaudeTrustIn(step.waitMs);
+        return;
+    case Konsole::ClaudeTrustStep::Decline:
+        decline(step.reason);
+        return;
+    case Konsole::ClaudeTrustStep::Down:
+        // The look after its redraw decides on Return.
+        m_session->sendTextSynthetic(Konsole::claudeTrustKey(false, appCursorKeys));
+        return;
+    case Konsole::ClaudeTrustStep::Up:
+        // The look after its redraw checks the pointer went back.
+        m_session->sendTextSynthetic(Konsole::claudeTrustKey(true, appCursorKeys));
+        decline(step.reason + QStringLiteral(" up=sent"));
+        return;
+    case Konsole::ClaudeTrustStep::Return:
+        m_session->sendTextSynthetic(QStringLiteral("\r"));
+        aaAuditTrustLog(m_session->daemonSessionId().left(8));
+        os_log(aaLog(),
+               "APP-AA fired: variant=claude.trust sent=\"Down,Enter\" qrow=%d lastrow=%d cursor=%d,%d rows=%d",
+               look.box.questionRow, look.box.lastRow, curRow, curCol, int(rows.size()));
+        return;
+    }
 }

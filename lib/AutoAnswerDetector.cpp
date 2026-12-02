@@ -895,4 +895,279 @@ bool autoAnswerQuestionGone(const QVector<QString> &rows)
     return true;
 }
 
+// ===========================================================================
+// Claude Code's folder-trust question
+// ===========================================================================
+
+// Its words, as 2.1.318 draws them (captured from a PTY) and 2.1.332's
+// TrustDialog still has them. The rows from the question down to the options,
+// read as one line, must be these exactly: a box that also lists a hook, an MCP
+// server, a tool permission or anything else the folder sets up for itself is
+// the person's to read, and so is one reworded in a later release.
+static const char kTrustTitle[]     = "Accessing workspace:";
+static const char kTrustQuestion[]  = "Quick safety check:";
+static const char kTrustText[]      =
+    "Quick safety check: Is this a project you created or one you trust? (Like your own code, a "
+    "well-known open source project, or work from your team). If not, take a moment to review what's "
+    "in this folder first. Claude Code'll be able to read, edit, and execute files here.";
+static const char kTrustHomeText[]  = " This is your home folder, so Yes lasts for this session only.";
+static const char kTrustGuideText[] = " Security guide";
+static const char kTrustNo[]        = "No, exit";
+static const char kTrustYes[]       = "Yes, I trust this folder";
+
+// How far above the question the box's title may be: the folder's path is
+// between them, on as many rows as it wraps to.
+static constexpr int kTrustTitleRows = 12;
+// How far under "No, exit" the key hints may be: past "Yes, I trust this
+// folder" and at most two blank rows.
+static constexpr int kTrustOptionToFooterRows = 4;
+
+// The label of a normalized option row, without its pointer, and whether it had one.
+static QString trustOptionLabel(const QString &norm, bool &pointed)
+{
+    pointed = norm.startsWith(QChar(GLYPH_POINTER));
+    return pointed ? norm.mid(1).trimmed() : norm;
+}
+
+ClaudeTrustMatch detectClaudeTrustPrompt(const QVector<QString> &rows)
+{
+    ClaudeTrustMatch out;
+    const int nrows = rows.size();
+    for (int r = nrows - 1; r >= 0 && out.questionRow < 0; --r)
+        if (asciiStartsWith(normRow(rows.at(r)), kTrustQuestion))
+            out.questionRow = r;
+    if (out.questionRow < 0)
+        return out;
+    out.shown = true;
+    const int qrow = out.questionRow;
+    const auto fail = [&out](const char *why) -> ClaudeTrustMatch {
+        out.failReason = QString::fromLatin1(why);
+        return out;
+    };
+
+    // The box's title, above the folder's path.
+    int titleRow = -1;
+    for (int r = qrow - 1; r >= 0 && r >= qrow - kTrustTitleRows && titleRow < 0; --r)
+        if (normRow(rows.at(r)) == QLatin1String(kTrustTitle))
+            titleRow = r;
+    if (titleRow < 0)
+        return fail("title");
+    // Between the title and the question the folder's path alone: one run of
+    // rows with ink, on as many rows as the path wraps to, blank rows around it
+    // only. A second run -- a warning about the folder, set apart from the path
+    // -- is not the box as drawn for a folder that sets up nothing of its own.
+    int runs = 0;
+    for (int r = titleRow + 1; r < qrow; ++r)
+        if (!normRow(rows.at(r)).isEmpty() && (r == titleRow + 1 || normRow(rows.at(r - 1)).isEmpty()))
+            ++runs;
+    if (runs != 1)
+        return fail("above_question");
+
+    // Down to the first option row -- one with the pointer, or one of the two
+    // labels -- every row with ink read as one line. Read across blank rows, so
+    // a box drawn without its gaps (one taller than the screen) reads the same.
+    QString text;
+    int optRow = -1;
+    for (int r = qrow; r < nrows && r <= qrow + kMaxQuestionToOptionRows; ++r) {
+        const QString n = normRow(rows.at(r));
+        if (r > qrow && (n.startsWith(QChar(GLYPH_POINTER)) || n == QLatin1String(kTrustNo)
+                         || n == QLatin1String(kTrustYes))) {
+            optRow = r;
+            break;
+        }
+        if (n.isEmpty())
+            continue;
+        if (!text.isEmpty())
+            text += QLatin1Char(' ');
+        text += n;
+    }
+    if (optRow < 0)
+        return fail("option_rows");
+    const QString plain = QLatin1String(kTrustText) + QLatin1String(kTrustGuideText);
+    const QString home = QLatin1String(kTrustText) + QLatin1String(kTrustHomeText)
+                         + QLatin1String(kTrustGuideText);
+    if (text != plain && text != home)
+        return fail("text");
+
+    // "No, exit" then "Yes, I trust this folder", unnumbered, in one column, the
+    // pointer on one of them.
+    if (optRow + 1 >= nrows)
+        return fail("options");
+    bool noPointed = false, yesPointed = false;
+    const QString no = trustOptionLabel(normRow(rows.at(optRow)), noPointed);
+    const QString yes = trustOptionLabel(normRow(rows.at(optRow + 1)), yesPointed);
+    if (no != QLatin1String(kTrustNo) || yes != QLatin1String(kTrustYes))
+        return fail("options");
+    if (noPointed == yesPointed)
+        return fail("pointer");
+    if (aaLabelCol(rows.at(optRow), noPointed) != aaLabelCol(rows.at(optRow + 1), yesPointed))
+        return fail("option_column");
+
+    // The key hints next, past blank rows only ("Enter to confirm · Esc to
+    // cancel"; not "Press Esc again to exit", shown after one Esc), and nothing
+    // with ink under them: the box is the live bottom of the screen.
+    int footer = -1;
+    for (int r = optRow + 2; r < nrows && r <= optRow + kTrustOptionToFooterRows; ++r) {
+        const QString n = normRow(rows.at(r));
+        if (n.isEmpty())
+            continue;
+        if (isFooterRow(n) && aaKeyHintRow(rows.at(r)))
+            footer = r;
+        break;
+    }
+    if (footer < 0)
+        return fail("footer");
+    for (int r = footer + 1; r < nrows; ++r)
+        if (!normRow(rows.at(r)).isEmpty())
+            return fail("below_footer");
+
+    // The latch key: the box's ink from its title, the folder's path under it,
+    // down through the footer, without blanks or the pointer -- the same box
+    // whichever option it points at and however Claude Code wraps it to the
+    // screen's width, so a resize does not make a box already dealt with look
+    // new. Never 0, which KSession reads as no box.
+    QString ink;
+    for (int r = titleRow; r <= footer; ++r)
+        for (const QChar c : rows.at(r))
+            if (!c.isSpace() && c != QChar(GLYPH_POINTER))
+                ink += c;
+    out.matched = true;
+    out.onYes = yesPointed;
+    out.lastRow = footer;
+    out.hash = fnv1a(ink);
+    if (out.hash == 0)
+        out.hash = 1;
+    return out;
+}
+
+ClaudeTrustStep claudeTrustStep(const ClaudeTrustState &state, const ClaudeTrustLook &look)
+{
+    ClaudeTrustStep step;
+    step.next = state;
+    const ClaudeTrustMatch &box = look.box;
+    const qint64 now = qMax<qint64>(look.now, 1);   // 0 stands for none in the state
+    const auto act = [&step](ClaudeTrustStep::Action action, const QString &reason = QString()) {
+        step.action = action;
+        step.reason = reason;
+        return step;
+    };
+    const auto wait = [&step](qint64 ms) {
+        step.action = ClaudeTrustStep::Wait;
+        step.waitMs = ms;
+        return step;
+    };
+
+    // The question has left the screen: the next one is answered, even one that
+    // reads the same. An Up still waiting for its look can no longer be checked.
+    if (!box.shown) {
+        const bool upUnchecked = state.keyAt != 0 && state.keyUp;
+        step.next.hash = 0;
+        step.next.keyAt = 0;
+        step.next.keyUp = false;
+        step.next.upAfter.clear();
+        if (upUnchecked)
+            return act(ClaudeTrustStep::Decline,
+                       QStringLiteral("up_not_verified question_gone after=") + state.upAfter);
+        return step;
+    }
+
+    // The look after a key. Return goes only to the same box with the pointer
+    // moved onto the yes -- by the Down: no key of the person's has come since --
+    // and not long after it. Anything else leaves the box to the person, the
+    // latch kept.
+    if (state.keyAt != 0) {
+        const bool sameBox = box.matched && box.hash == state.hash;
+        const bool typedSince = look.typedAt != 0 && look.typedAt >= state.keyAt;
+        // Where the key was to put the pointer: on the yes after the Down, back
+        // on "No, exit" after the Up.
+        const bool moved = sameBox && box.onYes != state.keyUp;
+        // The key's redraw not on screen yet -- a look can come before it, started
+        // by other output or by a look asked for earlier: look again once the
+        // time is up, unless that redraw starts one first.
+        if (sameBox && !moved && !typedSince && now - state.keyAt < kClaudeTrustStepMs)
+            return wait(state.keyAt + kClaudeTrustStepMs - now);
+
+        step.next.keyAt = 0;
+        step.next.keyUp = false;
+        step.next.upAfter.clear();
+        // The Up after a decline: one only, whatever this look finds.
+        if (state.keyUp) {
+            if (moved)
+                return step;
+            return act(ClaudeTrustStep::Decline, QStringLiteral("up_not_verified after=") + state.upAfter);
+        }
+
+        QString why;
+        if (!sameBox)
+            why = QStringLiteral("box_changed_after_down");
+        else if (typedSince)
+            why = QStringLiteral("person_typed_after_down");
+        else if (!moved)
+            why = QStringLiteral("pointer_not_moved_by_down");
+        else if (now - state.keyAt > kClaudeTrustStepMs)
+            why = QStringLiteral("look_too_late_after_down");
+        else if (!look.cursorAtBox)
+            why = QStringLiteral("cursor_not_at_prompt_after_down");
+        if (why.isEmpty())
+            return act(ClaudeTrustStep::Return);
+        // The pointer left on the yes by the Down, no key of the person's since:
+        // put it back on "No, exit", where Claude Code opened the box, so the
+        // box left to the person is the one it drew.
+        if (moved && !typedSince) {
+            step.next.keyAt = now;
+            step.next.keyUp = true;
+            step.next.upAfter = why;
+            return act(ClaudeTrustStep::Up, why);
+        }
+        return act(ClaudeTrustStep::Decline, why);
+    }
+
+    // Once per box: the one answered, or left to the person, stays so until a
+    // look finds no trust question on screen.
+    if (box.matched && box.hash == state.hash)
+        return step;
+    // Claude Code in this tab, not at the far end of a remote login; look again
+    // while the foreground is not yet known (kAutoAnswerFgRetries). Said in the
+    // log for a whole box only: Claude Code leaves its last frame on screen when
+    // it exits, and a shell under that frame is no question.
+    if (!look.claudeInTab) {
+        if (state.fgRetries < kAutoAnswerFgRetries) {
+            step.next.fgRetries = state.fgRetries + 1;
+            return wait(kAutoAnswerFgRetryMs);
+        }
+        if (box.matched)
+            return act(ClaudeTrustStep::Decline, QStringLiteral("foreground_not_claude"));
+        return step;
+    }
+    // Shown, but not as drawn for a folder that sets up nothing of its own, or
+    // not all of it yet: the person's.
+    if (!box.matched)
+        return act(ClaudeTrustStep::Decline, QStringLiteral("trust_box_not_matched failed=") + box.failReason);
+    // The box waiting for input, as a permission box must be: the cursor on it,
+    // or below it past blank rows only.
+    if (!look.cursorAtBox)
+        return act(ClaudeTrustStep::Decline, QStringLiteral("cursor_not_at_prompt"));
+    // The person typing here -- the Return that started Claude Code counts too:
+    // look again once they have stopped.
+    if (look.typedAt != 0 && now - look.typedAt < kClaudeTrustTypingMs)
+        return wait(kClaudeTrustTypingMs - (now - look.typedAt));
+
+    step.next.hash = box.hash;
+    // The pointer opens on "No, exit". On the yes already, someone moved it --
+    // the person, or a paired device, whose keys this app does not see -- and
+    // the answer is theirs.
+    if (box.onYes)
+        return act(ClaudeTrustStep::Decline, QStringLiteral("pointer_not_on_no"));
+    step.next.keyAt = now;
+    step.next.keyUp = false;
+    return act(ClaudeTrustStep::Down);
+}
+
+QString claudeTrustKey(bool up, bool appCursorKeys)
+{
+    QString key = appCursorKeys ? QStringLiteral("\x1bO") : QStringLiteral("\x1b[");
+    key += up ? QLatin1Char('A') : QLatin1Char('B');
+    return key;
+}
+
 } // namespace Konsole
