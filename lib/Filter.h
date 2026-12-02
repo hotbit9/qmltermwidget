@@ -26,7 +26,9 @@
 #include <QObject>
 #include <QStringList>
 #include <QHash>
+#include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QVector>
 
 namespace Konsole
 {
@@ -349,11 +351,64 @@ public:
      */
     static bool findPathInLine(const QString& lineText, int column, const QString& workDir,
                                bool acrossWords, LinePath& result);
+
+    /** The part of a path on one of the rows given to findPathAcrossRows(). */
+    struct RowSpan
+    {
+        int row = 0;        // index into the rows
+        int start = 0;      // [start, end) in that row's text
+        int end = 0;
+    };
+
+    /** How many rows a path broken over rows by a program may run over. */
+    static constexpr int maxPathRows = 3;
+
+    /** A path that runs from the end of one row onto the next ones. */
+    struct RowsPath
+    {
+        LinePath path;      // start and end index the rows joined as searched
+        QVector<RowSpan> spans;
+    };
+
+    /**
+     * Remembers, for a moment, what findPathAcrossRows() found at the end of
+     * each row, so a pointer moving over the same rows does not search the
+     * disk again for every move. Keyed by the rows' text and the folder.
+     */
+    class RowEndCache
+    {
+    public:
+        void clear() { _entries.clear(); }
+    private:
+        friend class FilePathFilter;
+        struct Entry { bool found = false; RowsPath path; qint64 at = 0; };
+        QHash<QString, Entry> _entries;
+        QElapsedTimer _clock;   // started once; Entry::at is read from it
+    };
+
+    /**
+     * Finds a path that a program broke over rows by itself, as a TUI wraps
+     * its text: the row ends without the terminal's wrap mark, and the rest
+     * follows on the next row, most often after an indent. Each of @p rows is
+     * the text of one row, or of rows the terminal wrapped into each other;
+     * @p column indexes rows[@p row], where the pointer is.
+     *
+     * A row is joined to the next, its indent left out, both across the space
+     * the program dropped at the break and with none (a break inside a word).
+     * A join counts only when the result exists, and never when the end of the
+     * row already names an existing file or folder by itself. A path may run
+     * over maxPathRows rows at most, so @p rows need hold no more than
+     * maxPathRows - 1 rows on either side of @p row. The longest one under
+     * the pointer wins.
+     */
+    static bool findPathAcrossRows(const QStringList& rows, int row, int column, const QString& workDir,
+                                   RowsPath& result, RowEndCache* cache = nullptr);
 protected:
     RegExpFilter::HotSpot* newHotSpot(int, int, int, int) override;
 private:
     static bool findPathToLineEnd(const QString& text, int column, const QString& workDir, LinePath& result);
     static bool findPathAcrossWords(const QString& text, int column, const QString& workDir, LinePath& result);
+    static bool findPathFromRowEnd(const QStringList& rows, int head, const QString& workDir, RowsPath& result);
     QString _workingDir;
     QString _editorCommand;
     static const QRegularExpression FilePathRegExp;

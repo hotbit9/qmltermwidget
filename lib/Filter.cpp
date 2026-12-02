@@ -1104,6 +1104,206 @@ bool FilePathFilter::findPathAcrossWords(const QString& text, int column, const 
     return found;
 }
 
+namespace {
+
+// How long findPathAcrossRows() keeps what it found at the end of a row: a
+// file made since is found once this has passed. The entries come from the
+// rows the pointer passed over in that time, a screenful or so.
+const qint64 kRowEndCacheMs = 1000;
+const int kRowEndCacheEntries = 256;
+
+int leadingBlanks(const QString& s)
+{
+    int n = 0;
+    while (n < s.length() && s.at(n) == QLatin1Char(' '))
+        ++n;
+    return n;
+}
+
+int textEnd(const QString& s)
+{
+    int n = s.length();
+    while (n > 0 && s.at(n - 1) == QLatin1Char(' '))
+        --n;
+    return n;
+}
+
+} // namespace
+
+// The longest existing path that runs from the end of rows[head] onto the
+// rows after it. It does not depend on where the pointer is, so it is worked
+// out once for all the columns of these rows (see RowEndCache).
+bool FilePathFilter::findPathFromRowEnd(const QStringList& rows, int head, const QString& workDir,
+                                        RowsPath& result)
+{
+    result = RowsPath();
+    if (head < 0 || head + 1 >= rows.size())
+        return false;
+    const int firstEnd = textEnd(rows.at(head));
+    if (firstEnd == 0)
+        return false;
+    const QString firstText = rows.at(head).left(firstEnd);
+    // A path across the break holds the last character before it, so the
+    // search is made from there.
+    const int anchor = firstEnd - 1;
+    if (isPathBreak(firstText.at(anchor)))
+        return false;
+
+    // A row after the head, without its indent or the blanks after it
+    struct Part { int row = 0; int indent = 0; QString text; };
+    auto partOf = [&rows](int row, Part& part) {
+        const QString& s = rows.at(row);
+        part.row = row;
+        part.indent = leadingBlanks(s);
+        part.text = s.mid(part.indent, textEnd(s) - part.indent);
+        return !part.text.isEmpty() && !isPathBreak(part.text.at(0));
+    };
+
+    // The row's end names an existing file or folder by itself: it is kept
+    // as it is, whatever a join would make. Asked only once a join is found,
+    // as the longest run wins and may hide a shorter one ending at the break.
+    auto headIsPath = [&]() {
+        LinePath own;
+        return findPathInLine(firstText, anchor, workDir, true, own);
+    };
+
+    auto take = [&](const LinePath& m, const QVector<Part>& parts, const QVector<int>& joins) {
+        result.path = m;
+        result.spans.append({head, m.start, firstEnd});
+        int at = firstEnd;
+        for (int i = 0; i < parts.size(); ++i) {
+            at += joins.at(i);
+            const int end = qMin(m.end, at + int(parts.at(i).text.length()));
+            if (end <= at)
+                break;
+            result.spans.append({parts.at(i).row, parts.at(i).indent, parts.at(i).indent + (end - at)});
+            at += parts.at(i).text.length();
+        }
+    };
+
+    // The space the program dropped at the break, or none: a word too long
+    // for the row is broken inside it.
+    const QString joins[] = { QStringLiteral(" "), QString() };
+    LinePath m;
+
+    Part second;
+    if (!partOf(head + 1, second))
+        return false;
+    for (const QString& join : joins) {
+        if (!findPathInLine(firstText + join + second.text, anchor, workDir, true, m))
+            continue;
+        if (m.end <= firstEnd || headIsPath())
+            return false;
+        take(m, {second}, {int(join.length())});
+        return true;
+    }
+
+    // Over three rows the middle one is path from end to end: it holds a '/'
+    // and no more blanks than the word search crosses. That keeps prose from
+    // being searched again with a third row.
+    Part third;
+    if (maxPathRows < 3 || head + 2 >= rows.size()
+        || !second.text.contains(QLatin1Char('/'))
+        || second.text.count(QLatin1Char(' ')) > kWordSearchBlanks
+        || !partOf(head + 2, third))
+        return false;
+    for (const QString& join1 : joins) {
+        const int secondEnd = firstEnd + join1.length() + second.text.length();
+        for (const QString& join2 : joins) {
+            if (!findPathInLine(firstText + join1 + second.text + join2 + third.text, anchor, workDir,
+                                true, m))
+                continue;
+            if (m.end <= firstEnd)
+                return false;
+            // Ends on the second row: the search over two rows above did not
+            // take it, so it is not taken here either
+            if (m.end <= secondEnd)
+                continue;
+            // Nor is the second row's end extended when it names a path by
+            // itself, as when the search starts on that row
+            LinePath own;
+            if (headIsPath() || findPathInLine(second.text, second.text.length() - 1, workDir, true, own))
+                return false;
+            take(m, {second, third}, {int(join1.length()), int(join2.length())});
+            return true;
+        }
+    }
+    return false;
+}
+
+bool FilePathFilter::findPathAcrossRows(const QStringList& rows, int row, int column, const QString& workDir,
+                                        RowsPath& result, RowEndCache* cache)
+{
+    result = RowsPath();
+    if (row < 0 || row >= rows.size() || column < 0)
+        return false;
+
+    // The character under the pointer, as findPathAcrossWords() takes it:
+    // column is the right half of cell column-1 or the left half of cell
+    // column, and past the end of the text it is the last character.
+    const QString& here = rows.at(row);
+    const int hereEnd = textEnd(here);
+    if (hereEnd == 0)
+        return false;
+    const int at = column >= hereEnd ? hereEnd - 1
+                 : (here.at(column) != QLatin1Char(' ') ? column : column - 1);
+    if (at < 0)
+        return false;
+
+    auto fromRowEnd = [&](int head, RowsPath& path) {
+        if (!cache)
+            return findPathFromRowEnd(rows, head, workDir, path);
+        if (!cache->_clock.isValid())
+            cache->_clock.start();
+        const qint64 now = cache->_clock.elapsed();
+        if (cache->_entries.size() >= kRowEndCacheEntries) {
+            cache->_entries.removeIf([now](QHash<QString, RowEndCache::Entry>::iterator e) {
+                return now - e->at > kRowEndCacheMs;
+            });
+            if (cache->_entries.size() >= kRowEndCacheEntries)
+                cache->_entries.clear();
+        }
+        // The folder and every row the search may read, each with its length
+        // so no two lists of rows make the same key
+        QString key = workDir;
+        for (int r = head; r < qMin(int(rows.size()), head + maxPathRows); ++r)
+            key += QLatin1Char('\n') + QString::number(rows.at(r).length()) + QLatin1Char(':') + rows.at(r);
+        // Kept with rows counted from the head, as the next call may be given
+        // the same rows at other places in its list
+        auto it = cache->_entries.find(key);
+        if (it == cache->_entries.end() || now - it->at > kRowEndCacheMs) {
+            RowEndCache::Entry entry;
+            entry.found = findPathFromRowEnd(rows, head, workDir, entry.path);
+            entry.at = now;
+            for (RowSpan& span : entry.path.spans)
+                span.row -= head;
+            it = cache->_entries.insert(key, entry);
+        }
+        path = it->path;
+        for (RowSpan& span : path.spans)
+            span.row += head;
+        return it->found;
+    };
+
+    // Every row that may start a path reaching the pointer's row
+    bool found = false;
+    for (int head = qMax(0, row - (maxPathRows - 1)); head <= row && head + 1 < rows.size(); ++head) {
+        RowsPath path;
+        if (!fromRowEnd(head, path))
+            continue;
+        for (const RowSpan& span : std::as_const(path.spans)) {
+            if (span.row != row || at < span.start || at >= span.end)
+                continue;
+            if (!found || path.path.text.length() > result.path.text.length()) {
+                result = path;
+                found = true;
+            }
+            break;
+        }
+    }
+    return found;
+}
+
 void FilePathFilter::HotSpot::activate(const QString& action)
 {
     QString path = filePath();

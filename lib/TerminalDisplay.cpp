@@ -2005,8 +2005,10 @@ void TerminalDisplay::paintFilters(QPainter& painter)
     if (_modifierHighlight && !_mouseOverHotspotArea.isEmpty()) {
         QFontMetrics metrics(font());
         for (int line = _hoverStartLine; line <= _hoverEndLine; line++) {
-            int startCol = (line == _hoverStartLine) ? _hoverStartCol : 0;
-            int endCol = (line == _hoverEndLine) ? _hoverEndCol : _columns;
+            int startCol, endCol;
+            hoverColumnsOnLine(line, startCol, endCol);
+            if (endCol <= startCol)
+                continue;
             QRect r;
             r.setCoords(startCol*_fontWidth + 1 + leftMargin,
                         line*_fontHeight + 1 + _topBaseMargin,
@@ -2941,12 +2943,16 @@ void TerminalDisplay::setFilePathEditorCommand(const QString& cmd)
 // Find the existing file or folder under a pixel position by scanning the
 // terminal line text (see FilePathFilter::findPathInLine). Handles filenames
 // with spaces and wrapped lines by checking filesystem existence. Outputs the
-// match bounds in terminal grid coordinates.
+// match bounds in terminal grid coordinates; for a path a program broke over
+// rows by itself, also the columns it covers on each line, in @p lineSpans.
 bool TerminalDisplay::findFilePathAt(int x, int y, bool acrossWords, FilePathFilter::LinePath &match,
-                                     int &outStartLine, int &outStartCol, int &outEndLine, int &outEndCol)
+                                     int &outStartLine, int &outStartCol, int &outEndLine, int &outEndCol,
+                                     QVector<QPair<int, int>> *lineSpans)
 {
     outStartLine = outStartCol = outEndLine = outEndCol = 0;
     match = FilePathFilter::LinePath();
+    if (lineSpans)
+        lineSpans->clear();
 
     if (!_screenWindow || !_filePathFilter)
         return false;
@@ -2959,28 +2965,38 @@ bool TerminalDisplay::findFilePathAt(int x, int y, bool acrossWords, FilePathFil
     int totalLines = _screenWindow->windowLines();
 
     // Walk backward/forward to find the full wrapped line sequence
-    int firstLine = charLine;
-    while (firstLine > 0 && firstLine - 1 < _lineProperties.size()
-           && (_lineProperties[firstLine - 1] & LINE_WRAPPED))
-        firstLine--;
-    int lastLine = charLine;
-    while (lastLine < totalLines - 1 && lastLine < _lineProperties.size()
-           && (_lineProperties[lastLine] & LINE_WRAPPED))
-        lastLine++;
+    auto wrappedFirst = [&](int line) {
+        while (line > 0 && line - 1 < _lineProperties.size()
+               && (_lineProperties[line - 1] & LINE_WRAPPED))
+            line--;
+        return line;
+    };
+    auto wrappedLast = [&](int line) {
+        while (line < totalLines - 1 && line < _lineProperties.size()
+               && (_lineProperties[line] & LINE_WRAPPED))
+            line++;
+        return line;
+    };
+    const int firstLine = wrappedFirst(charLine);
+    const int lastLine = wrappedLast(charLine);
 
     // Decode all lines in the wrapped sequence into one string.
     // Include trailing whitespace so each line is exactly 'columns' chars,
     // allowing reliable index-to-grid conversion (index / columns, index % columns).
-    QString lineText;
-    {
-        QTextStream stream(&lineText);
-        PlainTextDecoder decoder;
-        decoder.setTrailingWhitespace(true);
-        decoder.begin(&stream);
-        for (int ln = firstLine; ln <= lastLine; ln++)
-            decoder.decodeLine(&image[ln * columns], columns, 0);
-        decoder.end();
-    }
+    auto decodeLines = [&](int from, int to) {
+        QString text;
+        {
+            QTextStream stream(&text);
+            PlainTextDecoder decoder;
+            decoder.setTrailingWhitespace(true);
+            decoder.begin(&stream);
+            for (int ln = from; ln <= to; ln++)
+                decoder.decodeLine(&image[ln * columns], columns, 0);
+            decoder.end();
+        }
+        return text;
+    };
+    const QString lineText = decodeLines(firstLine, lastLine);
 
     int adjustedColumn = charColumn + (charLine - firstLine) * columns;
 
@@ -2993,8 +3009,64 @@ bool TerminalDisplay::findFilePathAt(int x, int y, bool acrossWords, FilePathFil
             acrossWords = false;
     }
 
-    if (!FilePathFilter::findPathInLine(lineText, adjustedColumn, _filePathFilter->workingDirectory(),
-                                        acrossWords, match))
+    const bool onLine = FilePathFilter::findPathInLine(lineText, adjustedColumn,
+                                                       _filePathFilter->workingDirectory(),
+                                                       acrossWords, match);
+
+    // A TUI wraps its own text: it breaks the row itself, often at a space it
+    // then drops, and indents the rest on the next row, which the terminal
+    // does not mark LINE_WRAPPED. A path broken that way is looked for over
+    // the rows around too, each of them a run of wrapped lines like the one
+    // here, and wins when it is longer than the one found on the line.
+    if (acrossWords) {
+        QStringList rows{lineText};
+        QVector<int> rowFirstLine{firstLine};
+        int row = 0;
+        for (int i = 1, line = firstLine; i < FilePathFilter::maxPathRows && line > 0; ++i) {
+            const int from = wrappedFirst(line - 1);
+            rows.prepend(decodeLines(from, line - 1));
+            rowFirstLine.prepend(from);
+            ++row;
+            line = from;
+        }
+        for (int i = 1, line = lastLine; i < FilePathFilter::maxPathRows && line < totalLines - 1; ++i) {
+            const int to = wrappedLast(line + 1);
+            rows.append(decodeLines(line + 1, to));
+            rowFirstLine.append(line + 1);
+            line = to;
+        }
+
+        FilePathFilter::RowsPath across;
+        if (FilePathFilter::findPathAcrossRows(rows, row, adjustedColumn, _filePathFilter->workingDirectory(),
+                                               across, &_rowEndCache)
+            && !across.spans.isEmpty()
+            && (!onLine || across.path.text.length() > match.text.length())) {
+            match = across.path;
+            // Each span to the lines it covers: [first, second) columns by line
+            QMap<int, QPair<int, int>> byLine;
+            for (const FilePathFilter::RowSpan& span : std::as_const(across.spans)) {
+                for (int i = span.start; i < span.end;) {
+                    const int stop = qMin(span.end, (i / columns + 1) * columns);
+                    byLine.insert(rowFirstLine.at(span.row) + i / columns,
+                                  qMakePair(i % columns, i % columns + (stop - i)));
+                    i = stop;
+                }
+            }
+            outStartLine = byLine.firstKey();
+            outStartCol = byLine.first().first;
+            outEndLine = byLine.lastKey();
+            outEndCol = byLine.last().second;
+            if (lineSpans) {
+                // A line between the spans (a blank one the terminal wrapped
+                // into a row) gets no underline
+                for (int line = outStartLine; line <= outEndLine; ++line)
+                    lineSpans->append(byLine.value(line, qMakePair(0, 0)));
+            }
+            return true;
+        }
+    }
+
+    if (!onLine)
         return false;
 
     outStartLine = firstLine + match.start / columns;
@@ -3009,6 +3081,9 @@ QVariantMap TerminalDisplay::resolveFilePathInfoAt(int x, int y)
     QVariantMap info;
     FilePathFilter::LinePath match;
     int sl, sc, el, ec;
+    // A click reads the disk afresh, so a file made since the pointer last
+    // passed here is found; the hover that follows it reuses what it read.
+    _rowEndCache.clear();
     if (!findFilePathAt(x, y, true, match, sl, sc, el, ec))
         return info;
     info.insert(QStringLiteral("path"), match.path);
@@ -3023,6 +3098,7 @@ bool TerminalDisplay::resolveAndOpenFileAt(int x, int y)
 {
     FilePathFilter::LinePath match;
     int sl, sc, el, ec;
+    _rowEndCache.clear(); // read afresh, as in resolveFilePathInfoAt()
     if (!findFilePathAt(x, y, true, match, sl, sc, el, ec))
         return false;
 
@@ -3156,6 +3232,7 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
 {
     QRegion previousArea = _mouseOverHotspotArea;
     _modifierHighlight = modifierHeld;
+    _hoverLineSpans.clear();
 
     if (!modifierHeld) {
         _mouseOverHotspotArea = QRegion();
@@ -3180,12 +3257,14 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
     // Over ssh the files are not here: keep the search up to the line end.
     int sl, sc, el, ec;
     FilePathFilter::LinePath match;
-    if (findFilePathAt(x, y, !remoteMode, match, sl, sc, el, ec)) {
+    QVector<QPair<int, int>> lineSpans;
+    if (findFilePathAt(x, y, !remoteMode, match, sl, sc, el, ec, &lineSpans)) {
         _hoverFromSmartResolve = true;
         _hoverStartLine = sl;
         _hoverStartCol = sc;
         _hoverEndLine = el;
         _hoverEndCol = ec;
+        _hoverLineSpans = lineSpans;
         // Use a bounding rect for repaint region (underline drawn per-line in paintFilters)
         _mouseOverHotspotArea = QRegion();
         QRect bounds;
@@ -3362,10 +3441,27 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
     return 0;
 }
 
+// The columns [startCol, endCol) the hover underline covers on a line between
+// _hoverStartLine and _hoverEndLine. Read by both the painted and the scene
+// graph path, so the two underline the same cells.
+void TerminalDisplay::hoverColumnsOnLine(int line, int &startCol, int &endCol) const
+{
+    const int i = line - _hoverStartLine;
+    if (i >= 0 && i < _hoverLineSpans.size()) {
+        startCol = _hoverLineSpans.at(i).first;
+        endCol = _hoverLineSpans.at(i).second;
+        return;
+    }
+    startCol = (line == _hoverStartLine) ? _hoverStartCol : 0;
+    endCol = (line == _hoverEndLine) ? _hoverEndCol : _columns;
+}
+
 void TerminalDisplay::clearHoverHotSpot()
 {
     _modifierHighlight = false;
     _hoverFromSmartResolve = false;
+    _hoverLineSpans.clear();
+    _rowEndCache.clear(); // the hover is over: keep nothing for the next one
     QRegion previousArea = _mouseOverHotspotArea;
     _mouseOverHotspotArea = QRegion();
     if (!previousArea.isEmpty())
@@ -5697,8 +5793,8 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
         // GPU-rendered glyphs. Color is the hovered cell's foreground, matching
         // the underlined text (legacy uses the char-under-cursor pen color).
         if (drawHoverUnderline && line >= _hoverStartLine && line <= _hoverEndLine) {
-            const int hlStart = (line == _hoverStartLine) ? _hoverStartCol : 0;
-            const int hlEnd   = (line == _hoverEndLine)   ? _hoverEndCol   : _columns;
+            int hlStart, hlEnd;
+            hoverColumnsOnLine(line, hlStart, hlEnd);
             const qreal uw = (hlEnd - hlStart) * _fontWidth - 2; // -1px each side
             if (hlEnd > hlStart && uw >= 1.0) {
                 const qreal ux = _leftMargin + hlStart * _fontWidth + 1;

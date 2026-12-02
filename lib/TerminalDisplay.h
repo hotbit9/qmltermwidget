@@ -1261,8 +1261,15 @@ private:
     bool _modifierHighlight = false;
     bool _hoverFromSmartResolve = false;
     int _hoverStartLine = 0, _hoverStartCol = 0, _hoverEndLine = 0, _hoverEndCol = 0;
+    // The columns [first, second) underlined on each line from _hoverStartLine,
+    // for a path a program broke over rows by itself (empty otherwise): only
+    // its text, not the indent before it or the blank row end after it.
+    QVector<QPair<int, int>> _hoverLineSpans;
+    void hoverColumnsOnLine(int line, int &startCol, int &endCol) const;
+    FilePathFilter::RowEndCache _rowEndCache;
     bool findFilePathAt(int x, int y, bool acrossWords, FilePathFilter::LinePath &match,
-                        int &startLine, int &startCol, int &endLine, int &endCol);
+                        int &startLine, int &startCol, int &endLine, int &endCol,
+                        QVector<QPair<int, int>> *lineSpans = nullptr);
     QString extractPathTextBoundsAt(int x, int y, int &startLine, int &startCol, int &endLine, int &endCol);
 
     // Apply/clear the default-foreground and keyboard-cursor color overrides
