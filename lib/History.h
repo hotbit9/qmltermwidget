@@ -202,7 +202,10 @@ public:
 private:
   int bufferIndex(int lineNumber) const;
 
-  HistoryLine* _historyBuffer;
+  // A slot for each line in use, at bufferIndex(): the table grows as lines are
+  // added and has _maxLineCount slots only once the history is full, when it
+  // turns into a ring. _wrappedLine has as many.
+  QVector<HistoryLine> _historyBuffer;
   QBitArray _wrappedLine;
   int _maxLineCount;
   int _usedLines;

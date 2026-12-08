@@ -285,7 +285,6 @@ void HistoryScrollFile::addLine(bool previousWrapped)
 // History Scroll Buffer //////////////////////////////////////
 HistoryScrollBuffer::HistoryScrollBuffer(unsigned int maxLineCount)
   : HistoryScroll(new HistoryTypeBuffer(maxLineCount))
-   ,_historyBuffer()
    ,_maxLineCount(0)
    ,_usedLines(0)
    ,_head(0)
@@ -295,7 +294,6 @@ HistoryScrollBuffer::HistoryScrollBuffer(unsigned int maxLineCount)
 
 HistoryScrollBuffer::~HistoryScrollBuffer()
 {
-    delete[] _historyBuffer;
 }
 
 void HistoryScrollBuffer::addCellsVector(const QVector<Character>& cells)
@@ -307,6 +305,13 @@ void HistoryScrollBuffer::addCellsVector(const QVector<Character>& cells)
     if ( _head >= _maxLineCount )
     {
         _head = 0;
+    }
+
+    if ( _historyBuffer.size() < _usedLines )
+    {
+        // One slot more: both make room for many at a time.
+        _historyBuffer.resize(_usedLines);
+        _wrappedLine.resize(_usedLines);
     }
 
     _historyBuffer[bufferIndex(_usedLines-1)] = cells;
@@ -336,7 +341,7 @@ int HistoryScrollBuffer::getLineLen(int lineNumber) const
 
   if ( lineNumber < _usedLines )
   {
-    return _historyBuffer[bufferIndex(lineNumber)].size();
+    return _historyBuffer.at(bufferIndex(lineNumber)).size();
   }
   else
   {
@@ -369,7 +374,7 @@ void HistoryScrollBuffer::getCells(int lineNumber, int startColumn, int count, C
     return;
   }
 
-  const HistoryLine& line = _historyBuffer[bufferIndex(lineNumber)];
+  const HistoryLine& line = _historyBuffer.at(bufferIndex(lineNumber));
 
   //kDebug() << "startCol " << startColumn;
   //kDebug() << "line.size() " << line.size();
@@ -382,22 +387,20 @@ void HistoryScrollBuffer::getCells(int lineNumber, int startColumn, int count, C
 
 void HistoryScrollBuffer::setMaxNbLines(unsigned int lineCount)
 {
-    HistoryLine* oldBuffer = _historyBuffer;
-    HistoryLine* newBuffer = new HistoryLine[lineCount];
+    const int usedLines = qMin(_usedLines,static_cast<int>(lineCount));
+    QVector<HistoryLine> newBuffer(usedLines);
 
-    for ( int i = 0 ; i < qMin(_usedLines,static_cast<int>(lineCount)) ; i++ )
+    for ( int i = 0 ; i < usedLines ; i++ )
     {
-        newBuffer[i] = oldBuffer[bufferIndex(i)];
+        newBuffer[i] = _historyBuffer.at(bufferIndex(i));
     }
 
-    _usedLines = qMin(_usedLines,static_cast<int>(lineCount));
+    _usedLines = usedLines;
     _maxLineCount = lineCount;
     _head = ( _usedLines == _maxLineCount ) ? 0 : _usedLines-1;
 
     _historyBuffer = newBuffer;
-    delete[] oldBuffer;
-
-    _wrappedLine.resize(lineCount);
+    _wrappedLine.resize(usedLines);
     dynamic_cast<HistoryTypeBuffer*>(m_histType)->m_nbLines = lineCount;
 }
 
@@ -428,16 +431,13 @@ int HistoryScrollBuffer::replaceAllLines(
         _head = (_usedLines > 0) ? (_usedLines - 1) : 0;
     }
 
+    _historyBuffer.resize(count);
+    _wrappedLine.resize(count);
+
     // Fill sequentially at raw indices 0..count-1
     for (int i = 0; i < count; i++) {
         _historyBuffer[i] = newLines[skip + i];
         _wrappedLine.setBit(i, wrappedFlags[skip + i]);
-    }
-
-    // Clear remaining slots
-    for (int i = count; i < static_cast<int>(_maxLineCount); i++) {
-        _historyBuffer[i].clear();
-        _wrappedLine.clearBit(i);
     }
 
     return skip;  // number of lines dropped due to capacity overflow

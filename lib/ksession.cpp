@@ -529,10 +529,9 @@ Konsole::Session *KSession::createSession(QString name)
     // Effectively unlimited scrollback: 1,000,000 lines.
     // Hard requirement: terminal history must not be capped during a
     // session — only the user-issued `clear` command (CSI 3 J) may wipe
-    // scrollback. HistoryScrollBuffer pre-allocates a pointer array of
-    // sizeof(QVector<Character>) (~16 B) per slot, so 1M lines costs
-    // ~16 MB of empty overhead before any content. Real cell storage grows
-    // lazily as lines are appended. We deliberately do NOT use
+    // scrollback. The limit itself costs nothing: HistoryScrollBuffer's
+    // table and its lines' cells grow as lines are appended, the table by
+    // sizeof(QVector<Character>) (24 B) a line. We deliberately do NOT use
     // HistoryTypeFile here: HistoryScrollFile does not implement
     // replaceAllLines() and would silently break the column-resize reflow
     // path in Screen::resizeImage(). 1M lines is more than any interactive
