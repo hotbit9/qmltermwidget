@@ -23,6 +23,7 @@
 
 // Qt
 #include <QColor>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QQuickPaintedItem>
 #include <QString>
@@ -63,6 +64,7 @@ class QKeyEvent;
 class QTimerEvent;
 class QWidget;
 class QSGNode; // GPU text-rendering scaffold (Phase 1)
+class QSGClipNode;      // GPU text-rendering: the sides of a panned item
 class QSGRectangleNode; // GPU text-rendering scaffold (Phase 1): explicit bg node handle
 class QSGTextNode;      // GPU text-rendering (Phase 2a): per-line glyph-run node
 class QTextLayout;      // GPU text-rendering (Phase 2b): cached shaped layout
@@ -125,6 +127,13 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(int scrollbarMaximum      READ getScrollbarMaximum                  NOTIFY scrollbarParamsChanged  )
    Q_PROPERTY(int scrollbarMinimum      READ getScrollbarMinimum                  NOTIFY scrollbarParamsChanged  )
    Q_PROPERTY(QSize fontMetrics         READ getFontMetrics                       NOTIFY changedFontMetricSignal )
+   // The fewest columns the terminal has, 0 for as many as fit. In an item too
+   // narrow for them the terminal keeps them at the same text size and the item
+   // shows part of their width: panOffset pixels are out of view on the left,
+   // of the panRange that do not fit (0 when all of them do).
+   Q_PROPERTY(int minimumColumns        READ minimumColumns  WRITE setMinimumColumns NOTIFY minimumColumnsChanged)
+   Q_PROPERTY(int panOffset             READ panOffset                            NOTIFY panChanged              )
+   Q_PROPERTY(int panRange              READ panRange                             NOTIFY panChanged              )
 
    Q_PROPERTY(bool enableBold           READ getBoldIntense   WRITE setBoldIntense NOTIFY boldIntenseChanged )
    Q_PROPERTY(bool enableItalic         READ getItalicEnabled WRITE setItalicEnabled NOTIFY italicEnabledChanged )
@@ -592,6 +601,31 @@ public:
     Q_INVOKABLE int updateHoverHotSpot(int x, int y, bool modifierHeld, bool remoteMode = false);
     Q_INVOKABLE void clearHoverHotSpot();
 
+    int minimumColumns() const { return _minimumColumns; }
+    void setMinimumColumns(int columns);
+    int panOffset() const { return _panOffset; }
+    int panRange() const { return _panRange; }
+
+    /**
+     * Takes the sideways part of a scroll event for panning, and returns the
+     * angle delta left to scroll with: a null point when it was all taken, or
+     * held until the gesture's direction is known. Meant for an item with a
+     * panRange; with none it takes nothing.
+     *
+     * @param phase The event's Qt::ScrollPhase
+     * @param scale The pixels of this item in one pixel of @p pixelDelta, so
+     *              the text moves with the fingers
+     */
+    Q_INVOKABLE QPointF panWithWheel(const QPointF& pixelDelta, const QPointF& angleDelta,
+                                     int modifiers, int phase, qreal scale);
+
+    /**
+     * Tells the display that the person typed @p text, for text that does not
+     * come as a key press: pans so that the cursor is in view, and follows the
+     * cursor while the program answers.
+     */
+    Q_INVOKABLE void followTyping(const QString& text = QString());
+
     int mouseAutohideDelay() const { return _mouseAutohideDelay; }
 
     /**
@@ -811,6 +845,10 @@ signals:
     void backgroundSizeActiveChanged();
     void promptTagsChanged();
     void plainColorsChanged();
+    void minimumColumnsChanged();
+    void panChanged();
+    /** Emitted when the person pans, not when the view follows the cursor. */
+    void pannedByPerson();
 
 protected:
     bool event( QEvent * ) override;
@@ -1128,6 +1166,54 @@ private:
 
     int _contentHeight;
     int _contentWidth;
+
+    // Sideways panning of an item too narrow for _minimumColumns. _leftMargin
+    // has _panOffset taken off it, so whatever turns a cell into a position or
+    // back through _leftMargin follows the pan. All 0 when the columns fit.
+    int _minimumColumns = 0;
+    int _panRange = 0;          // how many pixels of the columns do not fit
+    int _panOffset = 0;         // how many of them are out of view on the left
+    qreal _panPosition = 0;     // _panOffset before rounding, so slow pans add up
+    int _panFontWidth = 0;      // the cell width _panPosition was measured with
+
+    int panStep() const;
+    void updatePanRange(bool narrow);
+    bool setPanPosition(qreal position);
+    void panByPerson(qreal pixels);
+    bool panToColumns(int first, int last);
+
+    // The scroll gesture under way: its direction is decided from its first
+    // pixels and kept to its end, so that a swipe up or down never drifts
+    // sideways, nor a sideways one scrolls.
+    enum class WheelAxis { Undecided, Vertical, Horizontal };
+    WheelAxis _wheelAxis = WheelAxis::Undecided;
+    QPointF _wheelTravel;       // pixels so far, while undecided
+    QPointF _wheelHeldAngle;    // the angle delta held back meanwhile
+
+    // Typing brings the cursor into view and follows it for a moment, as what
+    // was typed comes back from the program. Output that runs past the typed
+    // text is not followed as it comes: the cursor is looked for once more
+    // when it pauses, at the next prompt if the command is done by then. Ended
+    // by the person panning or pressing a mouse button.
+    static const int FOLLOW_TYPING_TIME = 1000;
+    static const int FOLLOW_PAUSE_TIME = 100;
+    bool _followTyping = false;
+    QElapsedTimer _followClock;
+    qint64 _followLastLine = 0; // the last line the typed text can reach
+    QTimer* _followPauseTimer = nullptr;
+    qint64 cursorLine() const;
+    int typingColumn() const;
+    void panToTyping();
+    void followTypingOutput();
+    void stopFollowingTyping();
+
+    // Pans while a selection is dragged past a side of the item.
+    static const int SELECTION_PAN_INTERVAL = 40;
+    QTimer* _selectionPanTimer = nullptr;
+    QPoint _selectionPanPos;
+    void updateSelectionPan(const QPoint& pos);
+    void selectionPanEvent();
+
     int _lastEmittedHeight = 0;  // Track last emitted size to suppress
     int _lastEmittedWidth = 0;   // redundant SIGWINCH on tab switch
     bool _sessionSizeActive = true;
@@ -1481,6 +1567,12 @@ private:
     // dangle across a root rebuild. Unused on the legacy path.
     QSGRectangleNode *_gpuBackgroundNode = nullptr;
 
+    // Holds the line containers while _panRange is not 0, for their text to end
+    // at the item's sides; nullptr otherwise, the containers then being children
+    // of _gpuRootNode itself. Owned and valid as _gpuBackgroundNode is.
+    QSGClipNode *_gpuClipNode = nullptr;
+    QSGNode *updateGpuClip(QSGNode *root);
+
     // --- GPU text-rendering (Phase 2a/2b): per-line content subtree ---
     //
     // One per-visible-line container appended under _gpuRootNode AFTER
@@ -1504,7 +1596,7 @@ private:
     //   the leak and makes "only the current frame's content is in the tree" an
     //   explicit invariant rather than an emergent one.
     struct GpuLine {
-        QSGNode*                       container = nullptr; // child of root, OwnedByParent
+        QSGNode*                       container = nullptr; // child of root or _gpuClipNode, OwnedByParent
         std::vector<QSGRectangleNode*> bgPool;   // reusable per-run bg quads
         std::vector<QSGTextNode*>      textPool; // reusable per-run glyph nodes
         int usedBg   = 0;  // # of bgPool entries currently attached (live this frame)

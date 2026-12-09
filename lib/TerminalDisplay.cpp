@@ -35,6 +35,7 @@
 #include <QQuickWindow>
 // GPU text-rendering (Phase 1 scaffold + Phase 2a text): scene-graph node types
 // + the marker-file flag check.
+#include <QSGClipNode>
 #include <QSGNode>
 #include <QSGRectangleNode>
 #include <QSGTextNode>
@@ -405,6 +406,9 @@ void TerminalDisplay::setLowResolutionFont(bool value)
     if (_lowResolutionFont != value) {
         _lowResolutionFont = value;
         emit lowResolutionFontChanged();
+        // A pan is by whole pixels of the texture (panStep()), which are others now.
+        if (_panRange > 0)
+            propagateSize();
         update(); // re-trigger updatePaintNode() so the renderer follows the profile
     }
 }
@@ -477,6 +481,10 @@ TerminalDisplay::TerminalDisplay(QQuickItem *parent)
 ,_confirmMultilinePaste(false)
 ,m_font("Monospace", 12)
 ,m_color_role(QPalette::Window)
+// Left unset, a display built in the memory of a destroyed one still read that
+// one's session here; given a new session at the same address, setSession()
+// took it for the one it had and left the display attached to nothing.
+,m_session(nullptr)
 ,m_full_cursor_height(false)
 ,_leftBaseMargin(1)
 ,_topBaseMargin(1)
@@ -1527,6 +1535,9 @@ void TerminalDisplay::updateImage()
   // hover stale.
   _filterUpdateTimer->start();
 
+  if (_followTyping)
+    followTypingOutput();
+
   // Not debounced like the filters: a tag must move with its prompt in the
   // frame the prompt moves in. Cheap enough for that -- nothing at all without
   // a device's prompt in the session, else the screen's lines and only the
@@ -1733,7 +1744,15 @@ void TerminalDisplay::paint(QPainter *painter)
     {
         drawBackground(*painter,*rect,palette().window().color(),
                        true /* use opacity setting */);
-        drawContents(*painter, *rect);
+        QRect textRect = *rect;
+        if (_panRange > 0) {
+            // Whole lines, for the painter to cut: runs that started at the
+            // edge of the view would be others at every pan, and the same
+            // text would be drawn a little differently as it moves.
+            textRect.setLeft(_leftMargin);
+            textRect.setWidth(_columns * _fontWidth);
+        }
+        drawContents(*painter, textRect);
     }
     drawInputMethodPreeditString(*painter,preeditRect());
     paintFilters(*painter);
@@ -1937,10 +1956,7 @@ void TerminalDisplay::paintFilters(QPainter& painter)
     QPoint cursorPos = mapFromScene(QCursor::pos()).toPoint();
     int cursorLine;
     int cursorColumn;
-    int leftMargin = _leftBaseMargin
-                     + ((_scrollbarLocation == QTermWidget::ScrollBarLeft
-                        && !_scrollBar->isTransient())
-                        ? _scrollBar->width() : 0);
+    const int leftMargin = _leftMargin;
 
     getCharacterPosition( cursorPos , cursorLine , cursorColumn );
     Character cursorCharacter = _image[loc(cursorColumn,cursorLine)];
@@ -2243,6 +2259,10 @@ QRect TerminalDisplay::runTextArea(const TextRun& run) const
 
 void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
 {
+  // The pan is the painter's: the areas below are the ones of the text without
+  // it, so the rounding for a double-width line comes out the same at any pan.
+  paint.translate(-_panOffset, 0);
+
   // Legacy software renderer: walk runs (shared) and draw each via QPainter,
   // preserving the original DECDWL/DECDHL world-transform sequence exactly.
   walkVisibleRuns(rect, [&](const TextRun& run)
@@ -2258,7 +2278,7 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
      paint.setWorldTransform(textScale, true);
 
      //calculate the area in which the text will be drawn
-     QRect textArea = runTextArea(run);
+     QRect textArea = runTextArea(run).translated(_panOffset, 0);
 
      //move the calculated area to take account of scaling applied to the painter.
      //the position of the area from the origin (0,0) is scaled
@@ -2278,6 +2298,8 @@ void TerminalDisplay::drawContents(QPainter &paint, const QRect &rect)
      //reset back to single-width, single-height _lines
      paint.setWorldTransform(textScale.inverted(), true);
   });
+
+  paint.translate(_panOffset, 0);
 }
 
 void TerminalDisplay::blinkEvent()
@@ -2310,6 +2332,10 @@ void TerminalDisplay::updateCursor()
   // the cursor and the block stayed solid; one line short, the dirty rect's 1px
   // margin reached the cursor's top pixel row, which alone blinked.
   QRect cursorRect = imageToWidget( QRect(cursorCell(),QSize(1,1)) );
+  // Panned out of view, there is nothing to repaint -- and a rectangle outside
+  // the item repaints all of it.
+  if (_panRange > 0 && !cursorRect.intersects(contentsRect()))
+    return;
   update(cursorRect);
 }
 
@@ -2350,6 +2376,8 @@ void TerminalDisplay::updateImageSize()
   Character* oldimg = _image;
   int oldlin = _lines;
   int oldcol = _columns;
+  const int oldPanRange = _panRange;
+  const int oldPanOffset = _panOffset;
 
   makeImage();
 
@@ -2405,6 +2433,9 @@ void TerminalDisplay::updateImageSize()
 
   _resizing = false;
   updatePromptTags();   // the margins and the grid may have moved
+
+  if (_panRange != oldPanRange || _panOffset != oldPanOffset)
+      emit panChanged();
 }
 
 void TerminalDisplay::setScreenWindowResizeFrozen(bool frozen)
@@ -2542,6 +2573,9 @@ void TerminalDisplay::mousePressEvent(QMouseEvent* ev)
   // always be emitted even if it lands on the cell where the previous gesture's
   // motion ended (see _lastMouseMoveCell coalescing in mouseMoveEvent).
   _lastMouseMoveCell = QPoint(-1, -1);
+
+  // The text must not move under the pointer from here on.
+  stopFollowingTyping();
 
   if ( _possibleTripleClick && (ev->button()==Qt::LeftButton) ) {
     mouseTripleClickEvent(ev);
@@ -3247,10 +3281,7 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
 
-    int leftMargin = _leftBaseMargin
-                     + ((_scrollbarLocation == QTermWidget::ScrollBarLeft
-                         && !_scrollBar->isTransient())
-                        ? _scrollBar->width() : 0);
+    const int leftMargin = _leftMargin;
 
     // First try filesystem-based smart resolve (handles filenames with spaces,
     // and produces more accurate bounds than regex for complex filenames).
@@ -3519,10 +3550,7 @@ void TerminalDisplay::mouseMoveEvent(QMouseEvent* ev)
 
   int charLine = 0;
   int charColumn = 0;
-  int leftMargin = _leftBaseMargin
-                   + ((_scrollbarLocation == QTermWidget::ScrollBarLeft
-                       && !_scrollBar->isTransient())
-                      ? _scrollBar->width() : 0);
+  const int leftMargin = _leftMargin;
 
   getCharacterPosition(ev->position().toPoint(),charLine,charColumn);
 
@@ -3646,6 +3674,9 @@ void TerminalDisplay::extendSelection( const QPoint& position )
 
   if ( !_screenWindow )
       return;
+
+  if (_panRange > 0)
+      updateSelectionPan(position);
 
   //if ( !contentsRect().contains(ev->pos()) ) return;
   QPoint tL  = contentsRect().topLeft();
@@ -3858,6 +3889,9 @@ void TerminalDisplay::mouseReleaseEvent(QMouseEvent* ev)
     // against the cell the drag ended on.
     _lastMouseMoveCell = QPoint(-1, -1);
 
+    if (_selectionPanTimer)
+        _selectionPanTimer->stop();
+
     int charLine;
     int charColumn;
     getCharacterPosition(ev->pos(),charLine,charColumn);
@@ -3912,7 +3946,13 @@ void TerminalDisplay::getCharacterPosition(const QPointF& widgetPoint,int& line,
     if (line >= _usedLines)
         line = _usedLines - 1;
 
-    int x = widgetPoint.x() + _fontWidth / 2 - contentsRect().left() - _leftMargin;
+    qreal widgetX = widgetPoint.x();
+    // Beside the item is the cell at its edge, as it is when all of them fit,
+    // and not one panned out of view.
+    if (_panRange > 0)
+        widgetX = qBound(qreal(contentsRect().left()), widgetX, qreal(contentsRect().right()));
+
+    int x = widgetX + _fontWidth / 2 - contentsRect().left() - _leftMargin;
     if ( _fixedFont )
         column = x / _fontWidth;
     else
@@ -4286,6 +4326,8 @@ void TerminalDisplay::emitSelection(bool useXselection,bool appendReturn)
         text.append(QLatin1Char('\r'));
     }
 
+    followTyping(text);
+
     QKeyEvent e(QEvent::KeyPress, 0, Qt::NoModifier, text);
     emit keyPressedSignal(&e, true); // expose as a big fat keypress event
 
@@ -4495,6 +4537,9 @@ void TerminalDisplay::keyPressEvent( QKeyEvent* event )
         _screenWindow->setSelectionStart(selStart.x(), selStart.y(), false);
         _screenWindow->setSelectionEnd(selEnd.x(), selEnd.y());
 
+        if (_panRange > 0)
+            panToColumns(_kbSelEnd.x(), _kbSelEnd.x());
+
         event->accept();
         return;
     }
@@ -4530,6 +4575,12 @@ void TerminalDisplay::keyPressEvent( QKeyEvent* event )
         _cursorBlinking = false;
     }
 
+    // A modifier pressed on its own types nothing: Shift is also how the wheel
+    // pans.
+    if (key != Qt::Key_Shift && key != Qt::Key_Control && key != Qt::Key_Alt
+        && key != Qt::Key_AltGr && key != Qt::Key_Meta && key != Qt::Key_CapsLock)
+        followTyping(event->text());
+
     emit keyPressedSignal(event, false);
 
     event->accept();
@@ -4541,6 +4592,10 @@ void TerminalDisplay::inputMethodEvent( QInputMethodEvent* event )
     emit keyPressedSignal(&keyEvent, false);
 
     _inputMethodData.preeditString = event->preeditString().toStdWString();
+    // Both are empty when the input method is only reset, as it is when the
+    // focus leaves.
+    if (!event->commitString().isEmpty() || !event->preeditString().isEmpty())
+        followTyping(event->commitString());
     update(preeditRect() | _inputMethodData.previousPreeditRect);
 
     event->accept();
@@ -4774,6 +4829,14 @@ void TerminalDisplay::calcGeometry()
   {
      // ensure that display is always at least one column wide
      _columns = qMax(1,_contentWidth / _fontWidth);
+
+     // One column is an item that has no width yet, or none any more: kept as
+     // it is, for Session to go on ignoring its size (updateTerminalSize()).
+     const bool narrow = _columns > 1 && _columns < _minimumColumns;
+     if (narrow)
+         _columns = _minimumColumns;
+     updatePanRange(narrow);
+
      _usedColumns = qMin(_usedColumns,_columns);
 
      // ensure that display is always at least one line high
@@ -4989,6 +5052,305 @@ void TerminalDisplay::setMargin(int i)
 {
     _topBaseMargin = i;
     _leftBaseMargin = i;
+}
+
+/* ------------------------------------------------------------------------- */
+/*                                                                           */
+/*                              Sideways panning                             */
+/*                                                                           */
+/* ------------------------------------------------------------------------- */
+
+void TerminalDisplay::setMinimumColumns(int columns)
+{
+    columns = qMax(0, columns);
+    if (_minimumColumns == columns)
+        return;
+
+    _minimumColumns = columns;
+    propagateSize();
+    update();
+    emit minimumColumnsChanged();
+}
+
+// A low-resolution profile is drawn into a texture with fewer pixels than the
+// item has (textureResolutionScale in PreprocessedTerminal.qml). Panned by whole
+// pixels of that texture, a glyph covers the same ones wherever it is.
+int TerminalDisplay::panStep() const
+{
+    if (!_lowResolutionFont || !window())
+        return 1;
+    return qMax(1, qRound(window()->effectiveDevicePixelRatio()));
+}
+
+// Called by calcGeometry() once it knows _columns, _contentWidth and the
+// _leftMargin without a pan.
+void TerminalDisplay::updatePanRange(bool narrow)
+{
+    const int step = panStep();
+    const int hidden = narrow ? _columns * _fontWidth - _contentWidth : 0;
+    _panRange = (hidden + step - 1) / step * step;
+
+    // The column at the left edge stays there when the text size changes.
+    if (_panFontWidth > 0 && _panFontWidth != _fontWidth)
+        _panPosition = _panPosition * _fontWidth / _panFontWidth;
+    _panFontWidth = _fontWidth;
+
+    // An item without a width for a moment finds its pan again after it.
+    if (_columns > 1)
+        _panPosition = qBound(qreal(0), _panPosition, qreal(_panRange));
+    _panOffset = qBound(0, qRound(_panPosition / step) * step, _panRange);
+    _leftMargin -= _panOffset;
+}
+
+bool TerminalDisplay::setPanPosition(qreal position)
+{
+    const int step = panStep();
+    _panPosition = qBound(qreal(0), position, qreal(_panRange));
+    const int offset = qBound(0, qRound(_panPosition / step) * step, _panRange);
+    if (offset == _panOffset)
+        return false;
+
+    _leftMargin += _panOffset - offset;
+    _panOffset = offset;
+    updatePromptTags();
+    update();
+    emit panChanged();
+    return true;
+}
+
+void TerminalDisplay::panByPerson(qreal pixels)
+{
+    stopFollowingTyping();
+    setPanPosition(_panPosition + pixels);
+    emit pannedByPerson();
+}
+
+// Pans as little as brings the cells from one column to another into view, the
+// last of them first, with two more on either side.
+bool TerminalDisplay::panToColumns(int first, int last)
+{
+    const int space = qBound(0, (_contentWidth / _fontWidth - 1) / 2, 2);
+    const int left = qMax(0, first - space) * _fontWidth;
+    const int right = qMin(_columns, last + 1 + space) * _fontWidth;
+
+    qreal position = _panPosition;
+    if (left < position) {
+        // Back to the start of the lines as soon as the cells fit with it.
+        position = right <= _contentWidth ? 0 : left;
+    }
+    if (right > position + _contentWidth)
+        position = right - _contentWidth;
+    return setPanPosition(position);
+}
+
+QPointF TerminalDisplay::panWithWheel(const QPointF& pixelDelta, const QPointF& angleDelta,
+                                      int modifiers, int phase, qreal scale)
+{
+    if (_panRange <= 0)
+        return angleDelta;
+
+    const auto larger = [](const QPointF& delta) {
+        return qAbs(delta.x()) > qAbs(delta.y()) ? delta.x() : delta.y();
+    };
+    const bool shift = modifiers & Qt::ShiftModifier;
+
+    // A mouse wheel: four columns a notch, as its pixels are a guess of Qt's.
+    // With Shift held macOS may have turned its delta sideways already.
+    if (phase == Qt::NoScrollPhase) {
+        if (!shift && qAbs(angleDelta.x()) <= qAbs(angleDelta.y()))
+            return angleDelta;
+        panByPerson(-larger(angleDelta) / 120 * 4 * _fontWidth);
+        return {};
+    }
+
+    if (phase == Qt::ScrollBegin) {
+        _wheelAxis = WheelAxis::Undecided;
+        _wheelTravel = QPointF();
+        _wheelHeldAngle = QPointF();
+    }
+
+    if (shift) {
+        if (!pixelDelta.isNull())
+            panByPerson(-larger(pixelDelta) * scale);
+        return {};
+    }
+
+    if (_wheelAxis == WheelAxis::Vertical)
+        return angleDelta;
+    if (_wheelAxis == WheelAxis::Horizontal) {
+        // The phase that ends the gesture moves nothing.
+        if (pixelDelta.x() != 0)
+            panByPerson(-pixelDelta.x() * scale);
+        return {};
+    }
+
+    // The first pixels do not tell yet which way the fingers go. What leans up
+    // or down is passed on at once, for scrolling to start as soon as it does
+    // in an item that has nothing to pan; what leans sideways is held, as any
+    // scroll event that reaches the scroll bar moves it by a line or more.
+    static const qreal DECIDING_TRAVEL = 8;
+    _wheelTravel += pixelDelta;
+    const bool sideways = qAbs(_wheelTravel.x()) > qAbs(_wheelTravel.y());
+    if (qAbs(larger(_wheelTravel)) >= DECIDING_TRAVEL) {
+        _wheelAxis = sideways ? WheelAxis::Horizontal : WheelAxis::Vertical;
+        if (sideways) {
+            panByPerson(-_wheelTravel.x() * scale);
+            return {};
+        }
+    } else if (sideways) {
+        _wheelHeldAngle += angleDelta;
+        return {};
+    }
+    const QPointF angle = angleDelta + _wheelHeldAngle;
+    _wheelHeldAngle = QPointF();
+    return angle;
+}
+
+// The line the cursor is on, counted from the first line the session had, so
+// that it goes on counting as the screen scrolls.
+qint64 TerminalDisplay::cursorLine() const
+{
+    return qint64(_screenWindow->screen()->historyAppendCounter()) + cursorPosition().y();
+}
+
+// The column the person types at, or -1 when nothing shows where that is. A
+// program that hides the cursor and draws its own (Claude Code does) inverts
+// the one cell it is on: the nearest such cell to the row the hidden cursor was
+// left on. Longer inverted stretches are titles, bars and chosen rows.
+int TerminalDisplay::typingColumn() const
+{
+    if (!_screenWindow || !_screenWindow->screen())
+        return -1;
+
+    const QPoint cursor = cursorPosition();
+    if (_screenWindow->screen()->getMode(MODE_Cursor))
+        return cursor.x();
+    if (!_image)
+        return -1;
+
+    const auto inverted = [this](int x, int y) {
+        return x >= 0 && x < _usedColumns && (_image[loc(x, y)].rendition & RE_REVERSE);
+    };
+    for (int distance = 0; distance < _usedLines; ++distance) {
+        for (const int y : { cursor.y() - distance, cursor.y() + distance }) {
+            if (y < 0 || y >= _usedLines)
+                continue;
+            for (int x = _usedColumns - 1; x >= 0; --x) {
+                if (!inverted(x, y) || inverted(x - 1, y))
+                    continue;
+                // A wide character has a second cell, with no character in it.
+                const int end = x + 1 < _usedColumns && _image[loc(x + 1, y)].character == 0
+                                ? x + 2 : x + 1;
+                if (!inverted(end, y))
+                    return x;
+            }
+        }
+    }
+    return -1;
+}
+
+void TerminalDisplay::panToTyping()
+{
+    const int column = typingColumn();
+    if (column < 0)
+        return;
+    // The end of a composition is what is being typed.
+    const int width = qMax(1, string_width(_inputMethodData.preeditString));
+    panToColumns(column, qMin(column + width, _columns) - 1);
+}
+
+void TerminalDisplay::followTyping(const QString& text)
+{
+    if (_panRange <= 0 || !_screenWindow || !_screenWindow->screen())
+        return;
+
+    stopFollowingTyping();
+    _followTyping = true;
+    _followClock.start();
+    _followLastLine = cursorLine() + 1 + text.count(QLatin1Char('\r')) + text.length() / _columns;
+    panToTyping();
+}
+
+// Called with every new image while typed text may still be coming back.
+void TerminalDisplay::followTypingOutput()
+{
+    if (_panRange <= 0 || _followClock.hasExpired(FOLLOW_TYPING_TIME)) {
+        stopFollowingTyping();
+        return;
+    }
+
+    // Further down than the typed text goes is what a command prints: its
+    // cursor is wherever the output was cut, and following it would shake the
+    // view. Output is read from the start of its lines; where the cursor is
+    // matters again when the output pauses, as it does at the next prompt. (A
+    // program that draws the whole screen, or its own cursor, may put it on
+    // any line.)
+    if (!_alternateScreen && _screenWindow->screen()->getMode(MODE_Cursor)
+        && cursorLine() > _followLastLine) {
+        setPanPosition(0);
+        if (!_followPauseTimer) {
+            _followPauseTimer = new QTimer(this);
+            _followPauseTimer->setSingleShot(true);
+            _followPauseTimer->setInterval(FOLLOW_PAUSE_TIME);
+            connect(_followPauseTimer, &QTimer::timeout, this, [this] {
+                if (_followTyping && _panRange > 0)
+                    panToTyping();
+                _followTyping = false;
+            });
+        }
+        _followPauseTimer->start();
+        return;
+    }
+    panToTyping();
+}
+
+void TerminalDisplay::stopFollowingTyping()
+{
+    _followTyping = false;
+    if (_followPauseTimer)
+        _followPauseTimer->stop();
+}
+
+// The pointer, with a selection being dragged, is at `pos`: at a side of the
+// item with more text past it, the view pans on until the pointer leaves it.
+void TerminalDisplay::updateSelectionPan(const QPoint& pos)
+{
+    const bool left = pos.x() <= contentsRect().left() && _panOffset > 0;
+    const bool right = pos.x() >= contentsRect().right() && _panOffset < _panRange;
+    if (!left && !right) {
+        if (_selectionPanTimer)
+            _selectionPanTimer->stop();
+        return;
+    }
+
+    _selectionPanPos = pos;
+    if (!_selectionPanTimer) {
+        _selectionPanTimer = new QTimer(this);
+        _selectionPanTimer->setInterval(SELECTION_PAN_INTERVAL);
+        connect(_selectionPanTimer, &QTimer::timeout, this, &TerminalDisplay::selectionPanEvent);
+    }
+    if (!_selectionPanTimer->isActive())
+        _selectionPanTimer->start();
+}
+
+void TerminalDisplay::selectionPanEvent()
+{
+    if (_actSel == 0 || _panRange <= 0) {
+        _selectionPanTimer->stop();
+        return;
+    }
+
+    // Faster the further out the pointer is.
+    const QPoint pos = _selectionPanPos;
+    const bool left = pos.x() <= contentsRect().left();
+    const int distance = left ? contentsRect().left() - pos.x() : pos.x() - contentsRect().right();
+    const int cells = qMin(1 + distance / (2 * _fontWidth), 6);
+    panByPerson((left ? -cells : cells) * _fontWidth);
+
+    // On the same line: above or below the text, each call would scroll.
+    const int top = _topMargin;
+    const int bottom = qMax(top, _topMargin + _usedLines * _fontHeight - 1);
+    extendSelection(QPoint(pos.x(), qBound(top, pos.y(), bottom)));
 }
 
 AutoScrollHandler::AutoScrollHandler(QWidget* parent)
@@ -5235,6 +5597,7 @@ QSGNode *TerminalDisplay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
             delete oldNode;
             oldNode = nullptr;
             _gpuBackgroundNode = nullptr;
+            _gpuClipNode = nullptr;
             _gpuLineNodes.clear();        // pointers only; subtree already freed
             _gpuRootNode = nullptr;
         } else {
@@ -5250,6 +5613,7 @@ QSGNode *TerminalDisplay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
             oldNode = nullptr;
             _gpuRootNode = nullptr;
             _gpuBackgroundNode = nullptr;
+            _gpuClipNode = nullptr;
             _gpuLineNodes.clear();
             _gpuModeActive = false;
             // The base path emits imagePainted() from paint() (unchanged), so the
@@ -5301,6 +5665,7 @@ QSGNode *TerminalDisplay::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
         // node cache and stays valid across a root rebuild, so it is intentionally
         // left intact here (re-shaping would be wasted work).
         _gpuBackgroundNode = nullptr;
+        _gpuClipNode = nullptr;
         _gpuLineNodes.clear();
     }
     _gpuRootNode = root;
@@ -5421,7 +5786,8 @@ QTextLayout* TerminalDisplay::getGpuLayout(const std::wstring& text, const QFont
 // Node tree (children OwnedByParent):
 //   root
 //   ├── _gpuBackgroundNode               (window bg fill, painted first/behind)
-//   └── _gpuLineNodes[line].container    (one container per visible line)
+//   └── _gpuLineNodes[line].container    (one container per visible line;
+//                                         in _gpuClipNode when panned)
 //        ├── QSGRectangleNode … …        (reused per-run solid bg, != window bg)
 //        └── QSGTextNode … …             (reused per-run glyph run, setColor(fg))
 //
@@ -5497,9 +5863,10 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
     // pooled quads + text nodes with it. (These were live in the tree, so delete
     // is correct here — distinct from the per-frame tail-detach below, which
     // KEEPS unused pool nodes for reuse.)
+    QSGNode *linesParent = updateGpuClip(root);
     for (int line = usedLines; line < (int)_gpuLineNodes.size(); ++line) {
         if (QSGNode *c = _gpuLineNodes[line].container) {
-            root->removeChildNode(c);
+            linesParent->removeChildNode(c);
             delete c; // deletes pooled children (OwnedByParent); pools go with it
         }
     }
@@ -5514,7 +5881,7 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
         if (!gl.container) {
             gl.container = new QSGNode();
             gl.container->setFlag(QSGNode::OwnedByParent, true);
-            root->appendChildNode(gl.container);
+            linesParent->appendChildNode(gl.container);
         }
         QSGNode* container = gl.container;
 
@@ -5540,8 +5907,12 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
         // shared cell-walk clamps to [this line] only. Mirrors the inverse of
         // drawContents()'s luy/rly clamp (rect.top()/bottom() → line index).
         const int yTop = _topMargin + _fontHeight * line;
+        // The whole line also when only part of it is in view (see paint()):
+        // its runs, and so their shaped layouts, stay the same at every pan.
         const QRect lineRect(_leftMargin, yTop,
-                             qMax(1, (int)itemSize.width()), _fontHeight);
+                             _panRange > 0 ? _columns * _fontWidth
+                                           : qMax(1, (int)itemSize.width()),
+                             _fontHeight);
 
         walkVisibleRuns(lineRect, [&](const TextRun& run)
         {
@@ -5829,6 +6200,51 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
         gl.usedBg = bgCursor;
         gl.usedText = textCursor;
     }
+}
+
+// The node the line containers go in: a clip node in a panned item, whose lines
+// run past its sides, and the root in any other, which is then built as if
+// there were no panning. QQuickItem::clip would not do: PreprocessedTerminal
+// draws the item through a ShaderEffectSource that takes in the margin around
+// it, and that leaves the clip of its source item out.
+QSGNode *TerminalDisplay::updateGpuClip(QSGNode *root)
+{
+    const bool panned = _panRange > 0;
+    if (panned != (_gpuClipNode != nullptr)) {
+        QSGClipNode *oldClip = _gpuClipNode;
+        _gpuClipNode = nullptr;
+        if (panned) {
+            _gpuClipNode = new QSGClipNode();
+            _gpuClipNode->setFlag(QSGNode::OwnedByParent, true);
+            _gpuClipNode->setFlag(QSGNode::OwnsGeometry, true);
+            _gpuClipNode->setIsRectangular(true);
+            _gpuClipNode->setGeometry(new QSGGeometry(QSGGeometry::defaultAttributes_Point2D(), 4));
+            root->appendChildNode(_gpuClipNode);
+        }
+        // The containers are moved, with their pools, not made again.
+        QSGNode *from = oldClip ? static_cast<QSGNode *>(oldClip) : root;
+        QSGNode *to = _gpuClipNode ? static_cast<QSGNode *>(_gpuClipNode) : root;
+        for (GpuLine& gl : _gpuLineNodes) {
+            if (gl.container) {
+                from->removeChildNode(gl.container);
+                to->appendChildNode(gl.container);
+            }
+        }
+        if (oldClip) {
+            root->removeChildNode(oldClip);
+            delete oldClip;
+        }
+    }
+    if (!_gpuClipNode)
+        return root;
+
+    const QRectF rect(QPointF(0, 0), QSizeF(size()));
+    if (_gpuClipNode->clipRect() != rect) {
+        QSGGeometry::updateRectGeometry(_gpuClipNode->geometry(), rect);
+        _gpuClipNode->setClipRect(rect);
+        _gpuClipNode->markDirty(QSGNode::DirtyGeometry);
+    }
+    return _gpuClipNode;
 }
 
 QSize TerminalDisplay::size() const
