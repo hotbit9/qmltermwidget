@@ -28,13 +28,17 @@
 #include <cstdlib>
 #include <unistd.h>
 #include <cstring>
+#include <algorithm>
 #include <cctype>
 #include <deque>
+#include <utility>
 
 // Qt
 #include <QTextStream>
 #include <QDate>
+#include <QElapsedTimer>
 #include <QHash>
+#include <QSet>
 
 // KDE
 //#include <kdebug.h>
@@ -58,6 +62,8 @@ using namespace Konsole;
 #define loc(X,Y) ((Y)*columns+(X))
 #endif
 
+// In resizeImage() only: a row of the screen that history holds already.
+static const LineProperty kRecordedRow = 1 << 7;
 
 Character Screen::defaultChar = Character(' ',
         CharacterColor(COLOR_SPACE_DEFAULT,DEFAULT_FORE_COLOR),
@@ -75,8 +81,10 @@ Character Screen::defaultChar = Character(' ',
 // history, and the repaint scrolls them in a second time, right after the
 // first copy (measured: a 410-line block twice, back to back).
 //
-// The filter sees each line on its way into history and leaves out a run
-// that repeats the newest lines of history line for line:
+// The filter is given the rows of such a repaint (HistoryReprint tells which
+// those are) on their way into history, and leaves out a run that repeats the
+// newest lines of history line for line. Other output it only remembers: a
+// command run twice, or the same answer given twice, stays in history twice.
 //   - It keeps a hash of each of the last kWindow lines that went into
 //     history and, for lines with a letter or digit ("content" lines), where
 //     each hash was. Nothing scans history itself.
@@ -92,6 +100,11 @@ Character Screen::defaultChar = Character(' ',
 //   - Every other line goes into history unchanged and in order: a run that
 //     breaks off, or never reaches the newest line, gives back all it held.
 //     The owner commits held lines after a short while without a decision.
+//   - Before it does, dropIfOnScreen() looks for the rest of a run on the
+//     screen: a repaint is drawn at once, but its rows may scroll into
+//     history one at a time, minutes apart, as output follows. If the rest
+//     is there, the run is left out as above, and so is each line of the
+//     rest that scrolls in next, until one differs.
 // ---------------------------------------------------------------------------
 namespace Konsole
 {
@@ -129,8 +142,45 @@ public:
 
     // A line on its way into history. Appends to `commit`, in order, the
     // lines that go into history now; this line may be among them, be held,
-    // or be left out with the run it completes.
-    void offer(const QVector<Character>& cells, bool wrapped, QVector<Line>& commit);
+    // or be left out with the run it completes: then true.
+    bool offer(const QVector<Character>& cells, bool wrapped, QVector<Line>& commit);
+
+    // Leave out the held lines, if they and the topmost of the screen's
+    // rows (row(number, cells, wrapped) gives one) repeat the newest history,
+    // with at most blank or border lines held before that repeat, which are
+    // appended to `commit`.
+    template <typename Rows>
+    bool dropIfOnScreen(int rowCount, Rows row, QVector<Line>& commit)
+    {
+        const int held = _held.size();
+        const int lastStart = _firstContent < 0 ? held - 1 : _firstContent;
+        for (int k = 0; k < rowCount; ++k) {
+            Line line;
+            row(k, line.cells, line.wrapped);
+            key(line.cells.constData(), line.cells.size(), line.wrapped, line.hash, line.content);
+            _held.append(std::move(line));
+        }
+        for (int start = 0; start <= lastStart; ++start) {
+            for (int end = _held.size(); end >= held; --end) {
+                const qint64 source = _next - (end - start);
+                if (source < oldest())
+                    continue;
+                Run run{start, source, 0, 0, false};
+                int k = start;
+                while (k < end && _held[k].hash == at(source + (k - start)).hash)
+                    addContent(run, _held[k++]);
+                if (k < end || !accepted(run, end))
+                    continue;
+                _held.resize(held);
+                _expected = source + (held - start);
+                _expectedEnd = source + (end - start);
+                dropFrom(start, commit);
+                return true;
+            }
+        }
+        _held.resize(held);
+        return false;
+    }
 
     // Every held line, in order, for history.
     void takeHeld(QVector<Line>& commit)
@@ -148,11 +198,17 @@ public:
         _held.clear();
         _runs.clear();
         _firstContent = -1;
+        _expected = _expectedEnd = 0;
         ++_generation;
     }
 
     bool hasHeld() const { return !_held.isEmpty(); }
     quint64 generation() const { return _generation; }
+    // How many of the next lines dropIfOnScreen() left out as well.
+    int expected() const { return int(_expectedEnd - _expected); }
+
+    static void key(const Character* cells, int count, bool wrapped,
+                    quint64& hash, bool& content);
 
 private:
     struct Entry
@@ -169,8 +225,6 @@ private:
         bool distinct;          // whether another one differs from that
     };
 
-    static void key(const Character* cells, int count, bool wrapped,
-                    quint64& hash, bool& content);
     static void addContent(Run& run, const Line& line);
     qint64 oldest() const { return qMax<qint64>(0, _next - kWindow); }
     const Entry& at(qint64 number) const { return _ring[int(number % kWindow)]; }
@@ -188,6 +242,10 @@ private:
     QVector<Line> _held;
     QVector<Run> _runs;     // runs being followed; nothing is committed meanwhile
     int _firstContent = -1; // index in _held of the first content line, -1 for none
+    // Numbers of the history lines that the rest of a run left out by
+    // dropIfOnScreen() repeats, the next to scroll in first; equal for none.
+    qint64 _expected = 0;
+    qint64 _expectedEnd = 0;
     quint64 _generation = 0;
 };
 
@@ -361,7 +419,7 @@ bool HistoryRepaintFilter::startRuns(int i, QVector<Line>& commit)
     return false;
 }
 
-void HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
+bool HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
                                  QVector<Line>& commit)
 {
     const bool wasHolding = !_held.isEmpty();
@@ -369,6 +427,13 @@ void HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
     line.cells = cells;
     line.wrapped = wrapped;
     key(cells.constData(), cells.size(), wrapped, line.hash, line.content);
+    if (_expected < _expectedEnd) {
+        if (_expected >= oldest() && at(_expected).hash == line.hash) {
+            ++_expected;
+            return false;
+        }
+        _expected = _expectedEnd;
+    }
     _held.append(std::move(line));
     int i = _held.size() - 1;
     if (_firstContent < 0 && _held[i].content)
@@ -387,7 +452,7 @@ void HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
                 // Reached the newest line of history: nothing left to match.
                 if (accepted(run, i + 1)) {
                     dropFrom(run.start, commit);
-                    return;
+                    return true;
                 }
                 continue;
             }
@@ -402,12 +467,424 @@ void HistoryRepaintFilter::offer(const QVector<Character>& cells, bool wrapped,
     }
 
     if (_held[i].content && startRuns(i, commit))
-        return;
+        return true;
 
     if (_runs.isEmpty())
         settle(_held.size(), commit);
     if (!wasHolding && !_held.isEmpty())
         ++_generation;
+    return false;
+}
+
+// ---------------------------------------------------------------------------
+// HistoryReprint
+//
+// The filter above needs a second copy that reads line for line as the first
+// and follows right after it. An AI command-line tool also prints its
+// conversation again where neither holds (measured with Claude Code):
+//   - when it starts by resuming a session: a banner, then the conversation,
+//     below the old copy, its /exit and the shell line that started it, with
+//     tool calls folded differently and rows missing or added;
+//   - when the width changes, or a full-window view closes: from a point well
+//     before the top of the screen, broken into rows for the new width by the
+//     program itself.
+//
+// One object stands for one such print, and only while there is one does this
+// looser comparison apply. It begins when the program starts (Screen::
+// programStarted()) or goes back to the first row its output has on the
+// screen, and ends once output is quiet (the owner's timer), soon after
+// kMaxHoldMs if it never is, or once kMaxHeld rows have scrolled off. Until
+// then the rows that scroll off are held. Then they and the rows on the
+// screen are laid beside the newest history:
+//   - Text is compared without blanks and row breaks, as two widths, and our
+//     own reflow, put those in different places. Stretches that read the same
+//     are found, and the best series of them in the same order in both.
+//   - The series must hold enough letters and digits and, unless the program
+//     just started, end near the end of the old text: a repaint brings back
+//     what was on the screen. A repaint that begins where the screen did
+//     brings back nothing older, however much its text repeats.
+//   - A row is left out only when all of its text is inside one stretch that
+//     history holds, and a paragraph of which the old text holds only a part is
+//     kept whole. Every other row goes on to history, unchanged and in order.
+// The rows left out that are still on the screen are marked there, and are
+// passed over when they scroll off, minutes later, if they still read the same.
+// If there are none, the print may still begin with the newest lines of history,
+// too few to tell here: its rows then go by the filter above. What the program
+// prints after that is ordinary output.
+// ---------------------------------------------------------------------------
+class HistoryReprint
+{
+public:
+    using Line = HistoryRepaintFilter::Line;
+
+    // Rows held at most; a measured resume printed 2,000 of an 11 MB session.
+    static constexpr int kMaxHeld = 8192;
+    // Letters and digits that a repeat holds at least. More as a program
+    // starts, when only they tell it apart from a banner shown every time.
+    static constexpr int kMinText = 400;
+    static constexpr int kMinTextAtStart = 1000;
+    // A program is given this long to print after it started, and rows that
+    // keep scrolling off put off the decision for this long.
+    static constexpr int kStartMs = 5000;
+    static constexpr int kMaxHoldMs = 4000;
+
+    QVector<Line> before;       // the screen's rows when the print began
+    QVector<bool> recorded;     // of those, the ones whose text history holds
+    int top = 0;                // the row it began at
+    int above = 0;              // rows over that one still on the screen
+    bool starting = false;      // the program just started, or starts over
+    QVector<Line> held;         // rows of the print that scrolled off
+    QElapsedTimer clock;        // since it began
+
+    // For each row of the print, whether to leave it out of history. Sets
+    // `older` if the print may begin with lines of history all the same, too
+    // few or too different to tell here.
+    QVector<bool> repeated(HistoryScroll* history, const QVector<Line>& print,
+                           int screenLines, bool& older) const;
+
+private:
+    // The text of consecutive rows without blanks and row breaks.
+    struct Text
+    {
+        QVector<quint32> chars;
+        QVector<int> starts{0}; // where each row begins, then the end of the last
+        void add(const Character* cells, int count);
+        int rows() const { return int(starts.size()) - 1; }
+        int rowOf(int position) const
+        {
+            return int(std::upper_bound(starts.begin(), starts.end(), position)
+                       - starts.begin()) - 1;
+        }
+    };
+    // A stretch that reads the same in the old text and in the print.
+    struct Match
+    {
+        int old;
+        int print;
+        int length;
+    };
+
+    bool beginsAsBefore(const QVector<Line>& print, const QVector<int>& repeats) const;
+    bool sameRow(const QVector<Line>& print, int i) const
+    {
+        return top + i < before.size() && before[top + i].hash == print[i].hash;
+    }
+    static QVector<Match> findMatches(const Text& old, const Text& print);
+    static void keepTornParagraphs(const Text& print, const QVector<Match>& series,
+                                   QVector<int>& repeats);
+    static QVector<Match> bestSeries(QVector<Match> matches, int oldEndFrom, int oldEnd);
+};
+
+void HistoryReprint::Text::add(const Character* cells, int count)
+{
+    for (int k = 0; k < count; ++k) {
+        const Character& c = cells[k];
+        quint32 ch = quint32(c.character);
+        if (c.rendition & RE_EXTENDED_CHAR)
+            ch |= 1u << 31;
+        else if (ch == 0 || QChar::isSpace(char32_t(ch)))
+            continue;
+        else if (ch >= 0x2500 && ch <= 0x257F && !chars.isEmpty() && chars.last() == ch)
+            continue;   // a rule is as long as the width it was drawn for
+        chars.append(ch);
+    }
+    starts.append(int(chars.size()));
+}
+
+QVector<HistoryReprint::Match> HistoryReprint::findMatches(const Text& old, const Text& print)
+{
+    // Some of the places where kSeed characters begin are looked up, chosen by
+    // those characters alone so that both texts choose the same ones; a match
+    // found there is followed both ways to its ends.
+    constexpr int kSeed = 16;
+    constexpr int kMinLength = 24;
+    constexpr int kMaxPlaces = 16;
+    constexpr int kMaxMatches = 2000;
+    const auto eachSeed = [](const QVector<quint32>& text, auto visit) {
+        constexpr quint64 kBase = 0x9E3779B97F4A7C15ULL;
+        quint64 leaving = 1;
+        for (int k = 0; k < kSeed; ++k)
+            leaving *= kBase;
+        quint64 sum = 0;
+        for (int end = 1; end <= text.size(); ++end) {
+            sum = sum * kBase + text[end - 1];
+            if (end > kSeed)
+                sum -= leaving * text[end - 1 - kSeed];
+            const quint64 hash = (sum ^ (sum >> 29)) * 0xBF58476D1CE4E5B9ULL;
+            if (end >= kSeed && hash >> 62 == 0)
+                visit(hash, end - kSeed);
+        }
+    };
+
+    struct Place { int position; int previous; };   // the previous one with the same hash
+    QVector<Place> places;
+    QHash<quint64, int> newest;
+    eachSeed(print.chars, [&](quint64 hash, int position) {
+        places.append({position, newest.value(hash, -1)});
+        newest.insert(hash, int(places.size()) - 1);
+    });
+
+    QVector<Match> matches;
+    QHash<int, int> followed;   // old minus print position -> end, in the old text
+    // Text that repeats itself over and over matches everywhere: bound the work.
+    qint64 steps = 64 * (qint64(old.chars.size()) + print.chars.size());
+    const quint32* a = old.chars.constData();
+    const quint32* b = print.chars.constData();
+    eachSeed(old.chars, [&](quint64 hash, int position) {
+        int place = newest.value(hash, -1);
+        for (int tried = 0; place >= 0 && tried < kMaxPlaces && steps > 0; ++tried) {
+            int from = position;
+            int other = places[place].position;
+            place = places[place].previous;
+            int& end = followed[from - other];
+            if (end > from)
+                continue;
+            int to = from, otherTo = other;
+            while (to < old.chars.size() && otherTo < print.chars.size() && a[to] == b[otherTo])
+                ++to, ++otherTo;
+            while (from > 0 && other > 0 && a[from - 1] == b[other - 1])
+                --from, --other;
+            steps -= to - from + 1;
+            end = to;
+            if (to - from >= kMinLength)
+                matches.append({from, other, to - from});
+        }
+    });
+    if (matches.size() > kMaxMatches) {
+        std::nth_element(matches.begin(), matches.begin() + kMaxMatches, matches.end(),
+                         [](const Match& x, const Match& y) { return x.length > y.length; });
+        matches.resize(kMaxMatches);
+    }
+    return matches;
+}
+
+// The matches, in the same order in both texts, that together are longest; of
+// equals, the later in the old text. What two of them share counts once, so
+// one old copy stands for one new one. Text skipped between them costs a
+// little, up to a limit: the nearer match wins, and a long one is worth a jump.
+QVector<HistoryReprint::Match> HistoryReprint::bestSeries(QVector<Match> matches, int oldEndFrom,
+                                                          int oldEnd)
+{
+    constexpr int kSkipped = 16;
+    constexpr int kMaxCost = 100;
+    std::sort(matches.begin(), matches.end(), [](const Match& x, const Match& y) {
+        return x.print != y.print ? x.print < y.print : x.old < y.old;
+    });
+    struct Step { int score; int previous; int shared; };
+    QVector<Step> steps(matches.size());
+    int last = -1, highest = 0;
+    for (int i = 0; i < matches.size(); ++i) {
+        const Match& m = matches[i];
+        Step best{m.length, -1, 0};
+        for (int j = 0; j < i; ++j) {
+            const Match& p = matches[j];
+            const int oldGap = m.old - (p.old + p.length);
+            const int printGap = m.print - (p.print + p.length);
+            const int shared = qMax(0, qMax(-oldGap, -printGap));
+            if (p.old >= m.old || p.print >= m.print || shared >= m.length)
+                continue;
+            const int cost = qMin(kMaxCost, (qMax(0, oldGap) + qMax(0, printGap)) / kSkipped);
+            const int score = steps[j].score + m.length - shared - cost;
+            if (score >= best.score)
+                best = {score, j, shared};
+        }
+        steps[i] = best;
+        // Old text left over at the end counts as skipped, too.
+        const int total = best.score - qMin(kMaxCost, (oldEnd - m.old - m.length) / kSkipped);
+        if (m.old + m.length >= oldEndFrom
+            && (last < 0 || total > highest || (total == highest && m.old > matches[last].old))) {
+            last = i;
+            highest = total;
+        }
+    }
+    QVector<Match> series;
+    for (int i = last; i >= 0; i = steps[i].previous) {
+        const int shared = steps[i].shared;
+        series.prepend({matches[i].old + shared, matches[i].print + shared,
+                        matches[i].length - shared});
+    }
+    return series;
+}
+
+// Where the old text breaks off, or begins, in the middle of a paragraph of the
+// print (a resize cut it, and what was on the screen is gone), leaving out the
+// part that repeats would tear the paragraph: it stays whole.
+void HistoryReprint::keepTornParagraphs(const Text& print, const QVector<Match>& series,
+                                        QVector<int>& repeats)
+{
+    constexpr int kMaxEdit = 200;   // a row changed or added between two matches
+    const auto blank = [&](int row) { return print.starts[row] == print.starts[row + 1]; };
+    QSet<int> whole;
+    const auto keepAround = [&](int position) {
+        // The rows before and after the position; both are one paragraph's.
+        const int after = print.rowOf(position);
+        const int before = print.rowOf(position - 1);
+        if (after >= print.rows() || after > before + 1)
+            return;
+        for (int row = before; row >= 0 && !blank(row); --row)
+            whole.insert(row);
+        for (int row = after; row < print.rows() && !blank(row); ++row)
+            whole.insert(row);
+    };
+    for (int i = 0; i <= series.size(); ++i) {
+        const int end = i > 0 ? series[i - 1].print + series[i - 1].length : 0;
+        const int next = i < series.size() ? series[i].print : int(print.chars.size());
+        if (i > 0 && i < series.size() && next - end <= kMaxEdit
+            && series[i].old - series[i - 1].old - series[i - 1].length <= kMaxEdit)
+            continue;
+        if (i > 0)
+            keepAround(end);
+        if (i < series.size() && next > 0)
+            keepAround(next);
+    }
+    repeats.removeIf([&](int row) { return whole.contains(row); });
+}
+
+// Whether the print begins with what the screen began with. Its first few rows
+// tell, or all those before the first that repeats history: the first of them
+// may be why the program printed again.
+bool HistoryReprint::beginsAsBefore(const QVector<Line>& print, const QVector<int>& repeats) const
+{
+    constexpr int kFirstRows = 3;
+    QSet<quint64> shown;
+    for (int y = top; y < before.size(); ++y) {
+        if (before[y].content && !recorded[y])
+            shown.insert(before[y].hash);
+    }
+    int inPlace = 0, moved = 0, rows = 0, next = 0;
+    for (int i = 0; i < print.size(); ++i) {
+        const bool repeat = next < repeats.size() && repeats[next] == i;
+        next += repeat ? 1 : 0;
+        if (!print[i].content)
+            continue;
+        if (sameRow(print, i) && !recorded[top + i])
+            ++inPlace;
+        else if (repeat)
+            break;
+        else if (shown.contains(print[i].hash))
+            ++moved;
+        if (repeats.isEmpty() && ++rows == kFirstRows)
+            break;
+    }
+    return inPlace > 0 || moved > 1;
+}
+
+QVector<bool> HistoryReprint::repeated(HistoryScroll* history, const QVector<Line>& print,
+                                       int screenLines, bool& older) const
+{
+    constexpr int kMinChanged = 4;
+    QVector<bool> leave(print.size(), false);
+
+    // A row that reads as the screen did in the same place: history holds it
+    // now if it did then.
+    int changed = 0;
+    for (int i = 0; i < print.size(); ++i) {
+        if (sameRow(print, i))
+            leave[i] = recorded[top + i];
+        else if (print[i].content)
+            ++changed;
+    }
+
+    QVector<int> repeats;
+    if (changed >= kMinChanged) {
+        Text text;
+        for (const Line& line : print)
+            text.add(line.cells.constData(), int(line.cells.size()));
+        // The old text: history, as far back as the print can reach, then the
+        // screen's rows that are not in it. Those that are would be a second
+        // old copy of the same text, and excuse a second new one.
+        Text old;
+        const int total = history->getLines();
+        const int fromHistory = int(qMin<qint64>(total, 3 * qint64(print.size()) + 2048));
+        QVector<Character> cells;
+        for (int line = total - fromHistory; line < total; ++line) {
+            const int length = history->getLineLen(line);
+            cells.resize(length);
+            if (length > 0)
+                history->getCells(line, 0, length, cells.data());
+            old.add(cells.constData(), length);
+        }
+        for (int y = top - above; y < before.size(); ++y) {
+            if (!recorded[y])
+                old.add(before[y].cells.constData(), int(before[y].cells.size()));
+        }
+
+        const QVector<Match> series = bestSeries(
+            findMatches(old, text),
+            starting ? 0 : old.starts[qMax(0, old.rows() - 3 * screenLines)], int(old.chars.size()));
+        int letters = 0;
+        for (const Match& m : series) {
+            for (int k = m.print; k < m.print + m.length; ++k)
+                letters += QChar::isLetterOrNumber(char32_t(text.chars[k])) ? 1 : 0;
+        }
+
+        if (letters >= (starting ? kMinTextAtStart : kMinText)) {
+            int row = 0;
+            for (const Match& m : series) {
+                for (; row < print.size() && text.starts[row + 1] <= m.print + m.length; ++row) {
+                    const int from = text.starts[row], to = text.starts[row + 1];
+                    if (from == to || from < m.print)
+                        continue;
+                    if (m.old + to - m.print <= old.starts[fromHistory])
+                        repeats.append(row);
+                }
+            }
+            keepTornParagraphs(text, series, repeats);
+        }
+    }
+    if (!starting && beginsAsBefore(print, repeats))
+        repeats.clear();
+    else
+        older = !starting && repeats.isEmpty();
+    if (!repeats.isEmpty()) {
+        // Below the first changed row the text may have moved, and another
+        // copy of a line may stand where the old one did.
+        bool moved = false;
+        for (int i = 0; i < print.size(); ++i) {
+            moved = moved || !sameRow(print, i);
+            leave[i] = leave[i] && !moved;
+        }
+    }
+    for (int row : std::as_const(repeats))
+        leave[row] = true;
+
+    // Blank rows go with the text around them: left out between two rows that
+    // are, and where leaving rows out would put a second one after another.
+    const auto blank = [&](int i) {
+        for (const Character& c : print[i].cells) {
+            if ((c.rendition & RE_EXTENDED_CHAR) || (c.character != ' ' && c.character != 0))
+                return false;
+        }
+        return true;
+    };
+    bool leftOut = false, afterBlank = false;
+    for (int i = 0; i < print.size();) {
+        if (!blank(i)) {
+            leftOut = leave[i];
+            if (!leftOut)
+                afterBlank = false;
+            ++i;
+            continue;
+        }
+        int end = i;
+        while (end < print.size() && blank(end))
+            ++end;
+        const bool between = leftOut && (afterBlank || (end < print.size() && leave[end]));
+        for (; i < end; ++i)
+            leave[i] = leave[i] || between;
+        afterBlank = afterBlank || !between;
+    }
+    return leave;
+}
+
+static HistoryRepaintFilter::Line lineOf(const QVector<Character>& cells, LineProperty property)
+{
+    HistoryRepaintFilter::Line line;
+    line.cells = cells;
+    line.wrapped = property & LINE_WRAPPED;
+    HistoryRepaintFilter::key(cells.constData(), int(cells.size()), line.wrapped,
+                              line.hash, line.content);
+    return line;
 }
 
 } // namespace Konsole
@@ -450,8 +927,10 @@ void Screen::cursorUp(int n)
 {
     if (n == 0) n = 1; // Default
     int stop = cuY < _topMargin ? 0 : _topMargin;
+    const int from = cuY;
     cuX = qMin(columns-1,cuX); // nowrap!
     cuY = qMax(stop,cuY-n);
+    cursorMovedFrom(from);
 }
 
 void Screen::cursorDown(int n)
@@ -702,10 +1181,8 @@ void Screen::resizeImage(int new_lines, int new_columns)
 
     // Held lines belong to the history about to be reflowed, and what the
     // repaint filter remembers no longer matches history afterwards.
-    if (_repaintFilter) {
-        flushHeldHistory();
-        _repaintFilterStale = true;
-    }
+    flushHeldHistory();
+    _repaintFilterStale = true;
 
     const int oldColumns = columns;
     const int oldLines = lines;
@@ -734,6 +1211,8 @@ void Screen::resizeImage(int new_lines, int new_columns)
         allChars[histLineCount + i] = screenLines[i];
         allWrapped[histLineCount + i] = (lineProperties[i] & LINE_WRAPPED);
         allFlags[histLineCount + i] = lineProperties[i];
+        if (isRowRecorded(i))
+            allFlags[histLineCount + i] |= kRecordedRow;
     }
 
     // -------------------------------------------------------
@@ -754,6 +1233,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
     struct LogicalLine {
         QVector<Character> chars;
         bool hasDoubleWidthHeight;
+        bool recorded;  // history holds all of its rows, see _recordedRows
         QVector<PhysicalLine> originalPhysicals;
     };
 
@@ -762,6 +1242,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
 
     int cursorLogical = -1;
     int cursorLogicalCharOffset = -1;
+    int lastOfHistory = -1;     // the last logical line with text from history
 
     for (int i = 0; i < totalPhysical; i++) {
         // Determine if the PREVIOUS line was truly wrapped (not just
@@ -859,12 +1340,16 @@ void Screen::resizeImage(int new_lines, int new_columns)
             // Start of a new logical line
             LogicalLine newLogical;
             newLogical.hasDoubleWidthHeight = false;
+            newLogical.recorded = true;
             logicals.append(newLogical);
         }
 
         LogicalLine& current = logicals.last();
+        if (i < histLineCount + _rowsFromHistory)
+            lastOfHistory = logicals.size() - 1;
         QVector<Character>& phys = allChars[i];
         LineProperty flags = allFlags[i];
+        current.recorded = current.recorded && (flags & kRecordedRow);
 
         // Detect DOUBLEWIDTH/DOUBLEHEIGHT
         if (flags & (LINE_DOUBLEWIDTH | LINE_DOUBLEHEIGHT)) {
@@ -932,9 +1417,12 @@ void Screen::resizeImage(int new_lines, int new_columns)
 
     int newCuY = 0, newCuX = 0;
     bool cursorFound = false;
+    int historyEnd = -1;        // where the rows with text from history end
 
     for (int li = 0; li < logicals.size(); li++) {
         const LogicalLine& logical = logicals[li];
+        if (li == lastOfHistory + 1)
+            historyEnd = newPhysChars.size();
 
         // --- DOUBLEWIDTH/DOUBLEHEIGHT: pass through without reflow ---
         if (logical.hasDoubleWidthHeight) {
@@ -964,7 +1452,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
             }
             newPhysChars.append(QVector<Character>());
             newPhysWrapped.append(false);
-            newPhysFlags.append(LINE_DEFAULT);
+            newPhysFlags.append(logical.recorded ? kRecordedRow : LINE_DEFAULT);
             continue;
         }
 
@@ -1041,7 +1529,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
 
             newPhysChars.append(physLine);
             newPhysWrapped.append(isWrapped);
-            newPhysFlags.append(LINE_DEFAULT);
+            newPhysFlags.append(logical.recorded ? kRecordedRow : LINE_DEFAULT);
         }
 
         // Cursor at end of logical line (past all chars)
@@ -1069,11 +1557,15 @@ void Screen::resizeImage(int new_lines, int new_columns)
     int scrStart = totalNewPhys - newScrCount;
 
     // Rebuild history
-    QVector<QVector<Character>> histLines(newHistCount);
-    QVector<bool> histWrapped(newHistCount);
+    QVector<QVector<Character>> histLines;
+    QVector<bool> histWrapped;
+    histLines.reserve(newHistCount);
+    histWrapped.reserve(newHistCount);
     for (int i = 0; i < newHistCount; i++) {
-        histLines[i] = newPhysChars[i];
-        histWrapped[i] = newPhysWrapped[i];
+        if (newPhysFlags[i] & kRecordedRow)
+            continue;   // a row of the screen that history holds already
+        histLines.append(newPhysChars[i]);
+        histWrapped.append(newPhysWrapped[i]);
     }
 
     int droppedByReflow = 0;
@@ -1091,9 +1583,26 @@ void Screen::resizeImage(int new_lines, int new_columns)
     delete[] screenLines;
     screenLines = new ImageLine[new_lines + 1];
     lineProperties.resize(new_lines + 1);
+    // Fewer rows in all bring the newest of history back on the screen. A
+    // program that repaints erases them there and may not print them again:
+    // see beginReprint().
+    _rowsFromHistory = qBound(0, (historyEnd < 0 ? totalNewPhys : historyEnd) - scrStart, newScrCount);
+    const bool historyKept = _repaintFilter || _rowsFromHistory == 0;
+    if (!_repaintFilter)
+        _rowsFromHistory = 0;
+    _recordedRows.clear();
+    _printedRows.clear();
+    // The program's first row moved with the text over it.
+    _programTop = qMin(_programTop, 0);
 
     for (int i = 0; i < newScrCount; i++) {
         screenLines[i] = newPhysChars[scrStart + i];
+        const bool recorded = newPhysFlags[scrStart + i] & kRecordedRow;
+        newPhysFlags[scrStart + i] &= ~kRecordedRow;
+        if (recorded && historyKept) {
+            _recordedRows.resize(new_lines);
+            _recordedRows[i] = lineOf(screenLines[i], newPhysWrapped[scrStart + i]).hash;
+        }
         lineProperties[i] = newPhysWrapped[scrStart + i]
                            ? (LINE_WRAPPED | newPhysFlags[scrStart + i])
                            : newPhysFlags[scrStart + i];
@@ -1199,10 +1708,8 @@ void Screen::resizeImageLegacy(int new_lines, int new_columns)
     { // attempt to preserve focus and lines
         // Rows pushed out by the resize go straight into history, after any
         // held line; the repaint filter re-reads history before the next one.
-        if (_repaintFilter) {
-            flushHeldHistory();
-            _repaintFilterStale = true;
-        }
+        flushHeldHistory();
+        _repaintFilterStale = true;
         _bottomMargin = lines-1; // Temporary, scoped to the scrollUp loop.
         for (int i = 0; i < cuY-(new_lines-1); i++)
         {
@@ -1213,7 +1720,8 @@ void Screen::resizeImageLegacy(int new_lines, int new_columns)
             // because a remote client mirrors HistoryScroll separately from
             // the active screen. Preserve normal shell behavior for full-screen
             // margins.
-            if (!_isAlternateScreen && !hasCustomScrollRegion && hasScroll())
+            if (!_isAlternateScreen && !hasCustomScrollRegion && hasScroll()
+                && !isRowRecorded(0))
                 commitHistLine(screenLines[0], lineProperties[0] & LINE_WRAPPED);
             scrollUp(0,1);
         }
@@ -1238,6 +1746,8 @@ void Screen::resizeImageLegacy(int new_lines, int new_columns)
 
     lines = new_lines;
     columns = new_columns;
+    if (!_recordedRows.isEmpty())
+        _recordedRows.resize(lines);
     cuX = qMin(cuX,columns-1);
     cuY = qMin(cuY,lines-1);
 
@@ -1848,6 +2358,11 @@ void Screen::scrollUp(int from, int n)
     //FIXME: make sure `topMargin', `bottomMargin', `from', `n' is in bounds.
     moveImage(loc(0,from),loc(0,from+n),loc(columns,_bottomMargin));
     clearImage(loc(0,_bottomMargin-n+1),loc(columns-1,_bottomMargin),' ');
+    forgetRecordedRows(_bottomMargin-n+1, _bottomMargin);
+    if (from == 0) {
+        _programTop = qMax(qMin(_programTop, 0), _programTop - n);
+        _rowsFromHistory = qMax(0, _rowsFromHistory - n);
+    }
 }
 
 void Screen::scrollDown(int n)
@@ -1869,6 +2384,7 @@ void Screen::scrollDown(int from, int n)
         n = _bottomMargin - from;
     moveImage(loc(0,from+n),loc(0,from),loc(columns-1,_bottomMargin-n));
     clearImage(loc(0,from),loc(columns-1,from+n-1),' ');
+    forgetRecordedRows(from, from+n-1);
 }
 
 void Screen::setCursorYX(int y, int x)
@@ -1887,7 +2403,11 @@ void Screen::setCursorY(int y)
 {
     if (y == 0) y = 1; // Default
     y -= 1; // Adjust
+    const int from = cuY;
     cuY = qMax(0,qMin(lines  -1, y + (getMode(MODE_Origin) ? _topMargin : 0) ));
+    // Going to the first row counts from anywhere, that row itself too: a
+    // program about to draw the whole screen again goes there first.
+    cursorMovedFrom(cuY == 0 ? lines : from);
 }
 
 void Screen::home()
@@ -1973,6 +2493,8 @@ void Screen::moveImage(int dest, int sourceBegin, int sourceEnd)
         {
             screenLines[ (dest/columns)+i ] = screenLines[ (sourceBegin/columns)+i ];
             lineProperties[(dest/columns)+i]=lineProperties[(sourceBegin/columns)+i];
+            if (!_recordedRows.isEmpty())
+                _recordedRows[(dest/columns)+i] = _recordedRows.value((sourceBegin/columns)+i);
         }
     }
     else
@@ -1981,6 +2503,8 @@ void Screen::moveImage(int dest, int sourceBegin, int sourceEnd)
         {
             screenLines[ (dest/columns)+i ] = screenLines[ (sourceBegin/columns)+i ];
             lineProperties[(dest/columns)+i]=lineProperties[(sourceBegin/columns)+i];
+            if (!_recordedRows.isEmpty())
+                _recordedRows[(dest/columns)+i] = _recordedRows.value((sourceBegin/columns)+i);
         }
     }
 
@@ -2033,6 +2557,7 @@ void Screen::moveImage(int dest, int sourceBegin, int sourceEnd)
 void Screen::clearToEndOfScreen()
 {
     clearImage(loc(cuX,cuY),loc(columns-1,lines-1),' ');
+    forgetRecordedRows(cuY, lines-1);
 }
 
 void Screen::clearToBeginOfScreen()
@@ -2046,7 +2571,10 @@ void Screen::clearEntireScreen()
     // from natural newline-driven scrolling - matching macOS Terminal / iTerm2.
     // TUIs (Claude CLI, vim, htop) that redraw via CSI 2 J on the main screen
     // do not pollute scrollback with partial frames.
+    if (_repaintFilter)
+        beginReprint(0, _programTop > 0);
     clearImage(loc(0,0),loc(columns-1,lines-1),' ');
+    forgetRecordedRows(0, lines-1);
 }
 
 /*! fill screen with 'E'
@@ -2384,17 +2912,152 @@ void Screen::addHistLine()
     if (!hasScroll())
         return;
 
+    if (_reprint && _reprint->held.size() >= HistoryReprint::kMaxHeld)
+        flushHeldHistory();
+    const bool recorded = isRowRecorded(0);
     const bool wrapped = lineProperties[0] & LINE_WRAPPED;
-    if (!_repaintFilter) {
-        commitHistLine(screenLines[0], wrapped);
-        return;
+    if (_reprint) {
+        if (_reprint->above > 0) {
+            // A row from before the print goes to history first, if the
+            // program left it alone; if not, this is no print below old rows.
+            const int row = _reprint->top - _reprint->above--;
+            if (_reprint->before[row].hash != lineOf(screenLines[0], lineProperties[0]).hash)
+                _reprint.reset();
+        } else {
+            _reprint->held.append(lineOf(screenLines[0], lineProperties[0]));
+            if (_reprint->clock.elapsed() < HistoryReprint::kMaxHoldMs)
+                ++_reprintSteps;
+            return;
+        }
+    }
+    // Unless new output was drawn over it.
+    const bool printedAgain = !_printedRows.isEmpty()
+        && _printedRows.takeFirst() == lineOf(screenLines[0], lineProperties[0]).hash;
+    const bool repeated = !recorded && offerHistLine(screenLines[0], wrapped, printedAgain);
+    if (!printedAgain || repeated)
+        _printedRows.clear();
+}
+
+bool Screen::offerHistLine(const QVector<Character>& cells, bool wrapped, bool printedAgain)
+{
+    if (!_repaintFilter || !printedAgain) {
+        // Ordinary output: what reads alike in it was said twice.
+        if (_repaintFilter && _repaintFilter->hasHeld())
+            flushRepaintFilter();
+        if (_repaintFilter && !_repaintFilterStale)
+            _repaintFilter->record(cells.constData(), int(cells.size()), wrapped);
+        commitHistLine(cells, wrapped);
+        return false;
     }
     if (_repaintFilterStale)
         refillRepaintFilter();
     QVector<HistoryRepaintFilter::Line> lines;
-    _repaintFilter->offer(screenLines[0], wrapped, lines);
+    const bool repeated = _repaintFilter->offer(cells, wrapped, lines);
     for (const HistoryRepaintFilter::Line& line : std::as_const(lines))
         commitHistLine(line.cells, line.wrapped);
+    return repeated || !lines.isEmpty();
+}
+
+bool Screen::isRowRecorded(int y) const
+{
+    return y < _recordedRows.size() && _recordedRows[y] != 0
+           && _recordedRows[y] == lineOf(screenLines[y], lineProperties[y]).hash;
+}
+
+void Screen::forgetRecordedRows(int from, int to)
+{
+    for (int y = qMax(0, from); y <= to && y < _recordedRows.size(); ++y)
+        _recordedRows[y] = 0;
+}
+
+void Screen::programStarted()
+{
+    if (_isAlternateScreen)
+        return;
+    _programTop = cuY;
+    // A program that prints below the old text has nothing under the cursor.
+    for (int y = cuY; y < lines; ++y) {
+        if (lineOf(screenLines[y], lineProperties[y]).content)
+            return;
+    }
+    beginReprint(cuY, true);
+}
+
+void Screen::programEnded()
+{
+    flushHeldHistory();
+    _programTop = -1;
+}
+
+// The cursor went up from `row`: a program may be about to print again from
+// the first row its output has on the screen.
+void Screen::cursorMovedFrom(int row)
+{
+    const int first = qMax(0, _programTop);
+    if (_repaintFilter && row > first && cuY <= first)
+        beginReprint(cuY, first > 0);
+}
+
+void Screen::beginReprint(int top, bool starting)
+{
+    if (_isAlternateScreen || _suppressHistoryGrowth || !hasScroll())
+        return;
+    if (_reprint && _reprint->top == top && _reprint->held.isEmpty()) {
+        // Erasing the rows and going back to the first of them is one print.
+        // A row in `before` shares its cells with the screen's until that one
+        // is written to: other cells are printed ones. Rows a resize added
+        // since have none to compare with.
+        bool printed = false;
+        for (int y = top; y < qMin(lines, int(_reprint->before.size())) && !printed; ++y) {
+            printed = !screenLines[y].isEmpty()
+                      && screenLines[y].constData() != _reprint->before[y].cells.constData();
+        }
+        if (!printed)
+            return;
+    }
+    flushHeldHistory();
+    // What a resize brought back from history returns there.
+    const int returned = top == 0 ? std::exchange(_rowsFromHistory, 0) : 0;
+    if (returned > 0)
+        _recordedRows.resize(lines);
+    for (int y = 0; y < returned; ++y) {
+        if (!isRowRecorded(y))
+            offerHistLine(screenLines[y], lineProperties[y] & LINE_WRAPPED, false);
+        _recordedRows[y] = lineOf(screenLines[y], lineProperties[y]).hash;
+    }
+    _lateHistoryLines += returned;
+    _reprint = std::make_unique<HistoryReprint>();
+    _reprint->top = _reprint->above = top;
+    _reprint->starting = starting;
+    for (int y = 0; y < lines; ++y) {
+        _reprint->before.append(lineOf(screenLines[y], lineProperties[y]));
+        _reprint->recorded.append(isRowRecorded(y));
+    }
+    _reprint->clock.start();
+    ++_reprintSteps;
+}
+
+void Screen::finishReprint()
+{
+    const std::unique_ptr<HistoryReprint> reprint = std::move(_reprint);
+    QVector<HistoryRepaintFilter::Line> print = std::move(reprint->held);
+    const int held = int(print.size());
+    for (int y = reprint->above; y < lines; ++y)
+        print.append(lineOf(screenLines[y], lineProperties[y]));
+    bool older = false;
+    const QVector<bool> leave = reprint->repeated(history, print, lines, older);
+    for (int i = 0; i < held; ++i) {
+        // What follows a row left out is not the rest of the row before it.
+        if (!leave[i] && offerHistLine(print[i].cells, print[i].wrapped && !leave.value(i + 1), older))
+            older = false;
+    }
+    // The rows of it on the screen are the repaint filter's too as they go.
+    _printedRows.clear();
+    for (int i = held; older && i < print.size(); ++i)
+        _printedRows.append(print[i].hash);
+    _recordedRows.resize(lines);
+    for (int i = held; i < print.size(); ++i)
+        _recordedRows[reprint->above + i - held] = leave[i] ? print[i].hash : 0;
 }
 
 void Screen::setSkipRepaintedHistory(bool on)
@@ -2408,30 +3071,62 @@ void Screen::setSkipRepaintedHistory(bool on)
         flushHeldHistory();
         _repaintFilter.reset();
         _repaintFilterStale = false;
+        _rowsFromHistory = 0;
     }
 }
 
 bool Screen::hasHeldHistory() const
 {
-    return _repaintFilter && _repaintFilter->hasHeld();
+    return _reprint || (_repaintFilter && _repaintFilter->hasHeld());
 }
 
 quint64 Screen::heldHistoryGeneration() const
 {
-    return _repaintFilter ? _repaintFilter->generation() : 0;
+    quint64 generation = _reprintSteps + (_repaintFilter ? _repaintFilter->generation() : 0);
+    // A program that just started may take a while to print: no two answers
+    // are the same until it has, or its time is over.
+    if (_reprint && _reprint->starting && _reprint->held.isEmpty()
+        && _reprint->clock.elapsed() < HistoryReprint::kStartMs) {
+        int y = _reprint->above;
+        while (y < lines && !lineOf(screenLines[y], lineProperties[y]).content)
+            ++y;
+        if (y == lines)
+            generation += quint64(_reprint->clock.elapsed());
+    }
+    return generation;
 }
 
 void Screen::flushHeldHistory()
 {
-    if (!_repaintFilter || !_repaintFilter->hasHeld())
-        return;
+    const int appended = _histAppendCounter;
+    if (_reprint)
+        finishReprint();
+    if (_repaintFilter && _repaintFilter->hasHeld())
+        flushRepaintFilter();
+    _lateHistoryLines += _histAppendCounter - appended;
+}
+
+void Screen::flushRepaintFilter()
+{
     QVector<HistoryRepaintFilter::Line> lines;
-    _repaintFilter->takeHeld(lines);
+    const auto row = [this](int y, QVector<Character>& cells, bool& wrapped) {
+        cells = screenLines[y];
+        wrapped = lineProperties[y] & LINE_WRAPPED;
+    };
+    int printed = 0;
+    while (printed < qMin(this->lines, int(_printedRows.size()))
+           && _printedRows[printed] == lineOf(screenLines[printed], lineProperties[printed]).hash)
+        ++printed;
+    if (_repaintFilter->dropIfOnScreen(printed, row, lines)) {
+        _printedRows.resize(_repaintFilter->expected());
+    } else {
+        _repaintFilter->takeHeld(lines);
+        _printedRows.clear();
+    }
     if (!hasScroll())
         return;
     for (const HistoryRepaintFilter::Line& line : std::as_const(lines))
         commitHistLine(line.cells, line.wrapped);
-    _lateHistoryLines += int(lines.size());
 }
 
 // Only ever called with nothing held: every place that marks the filter stale
@@ -2528,10 +3223,8 @@ void Screen::appendHistoricalCells(const QVector<Character> &cells, bool wrapped
 
     // Restored rows go after anything held, and are read into the repaint
     // filter with the rest of history before the next live line.
-    if (_repaintFilter) {
-        flushHeldHistory();
-        _repaintFilterStale = true;
-    }
+    flushHeldHistory();
+    _repaintFilterStale = true;
 
     int oldHistLines = history->getLines();
 
@@ -2595,13 +3288,17 @@ void Screen::setScroll(const HistoryType& t , bool copyPreviousScroll)
 
     // Held lines go with the history they were headed for: carried over with
     // it, or gone when it is emptied (\e[3J, Clear Scrollback).
-    if (_repaintFilter) {
-        if (copyPreviousScroll)
-            flushHeldHistory();
-        else
+    if (copyPreviousScroll) {
+        flushHeldHistory();
+    } else {
+        _reprint.reset();
+        _recordedRows.clear();
+        _printedRows.clear();
+        _rowsFromHistory = 0;
+        if (_repaintFilter)
             _repaintFilter->clear();
-        _repaintFilterStale = true;
     }
+    _repaintFilterStale = true;
 
     if ( copyPreviousScroll )
         history = t.scroll(history);

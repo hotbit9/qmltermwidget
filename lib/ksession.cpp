@@ -1646,8 +1646,9 @@ void KSession::sendAutoAnswerPolicy(bool enabled)
 // We scan the EMULATOR's already-rendered visible grid (not the raw daemon byte
 // stream) because the emulator has already resolved Claude's absolute-cursor /
 // CHA-column dialect into a clean grid — making detection immune to the byte
-// recognizer's dialect fragility. On a confirmed bare-"Yes" box for an enabled
-// session, runAutoAnswerScan() injects the answer "1" exactly once per box.
+// recognizer's dialect fragility. On a confirmed box, option 1 its once-only yes,
+// for an enabled session, runAutoAnswerScan() injects the answer "1" once, and
+// again on each recheck (aaRecheckSoon) that finds the box still waiting.
 // ---------------------------------------------------------------------------
 
 static os_log_t aaLog()
@@ -1656,7 +1657,7 @@ static os_log_t aaLog()
     return log;
 }
 
-// Blank-row test for the auto-answer misfire guard: a row is blank when every
+// Blank-row test for a remote login's auto-answer misfire guard: a row is blank when every
 // cell is NUL or space. Used to find the last INKED row, which is the true
 // content bottom the guard anchors on (the grid height overstates it — a
 // Windows/ConPTY shell leaves ~20 trailing blank rows below the live prompt).
@@ -1717,42 +1718,6 @@ static bool aaOpenAudit(QFile &file)
     return false;
 }
 
-// Append one audit line:
-//   "<iso-time> session=<8> [ai=remote] variant=<id> opt1=\"<label>\" sent=\"1\""
-// Auto-answer DECLINE records, written to the same file as the successes above.
-//
-// The audit sink records only what DID fire, so a box that is silently declined
-// leaves no trace at all -- which has now cost three separate diagnosis rounds.
-// This is the counterpart, deliberately kept small enough to stay in permanently:
-//
-//   * numbers and identifiers ONLY. An earlier temporary version dumped raw grid
-//     rows and put 252 lines of the user's terminal content on disk; nothing here
-//     writes screen text. `prefix` is the phrase from OUR OWN configured list,
-//     not something scraped off the screen.
-//   * deduped on a caller-supplied key, so a box that sits declined writes ONE
-//     line rather than ~2.5 per second, and
-//   * floored at one line per AA_DECLINE_MIN_GAP_MS per session, so key churn
-//     cannot defeat the dedupe.
-static constexpr qint64 AA_DECLINE_MIN_GAP_MS = 2000;
-
-void KSession::aaDeclineLog(const QString &key, const QString &line)
-{
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (key == m_aaLastDeclineKey && now - m_aaLastDeclineMs < AA_DECLINE_MIN_GAP_MS)
-        return;
-    m_aaLastDeclineKey = key;
-    m_aaLastDeclineMs = now;
-
-    QFile f;
-    if (!aaOpenAudit(f))
-        return;
-    const QString sess = m_session ? m_session->daemonSessionId().left(8) : QString();
-    QString rec = QDateTime::currentDateTime().toString(Qt::ISODateWithMs);
-    rec += QStringLiteral(" session=") + (sess.isEmpty() ? QStringLiteral("none") : sess);
-    rec += QLatin1Char(' ') + line;
-    f.write(rec.toUtf8()); f.write("\n"); f.close();
-}
-
 // One line of the audit log: "<iso-time> session=<8|none|all> <what>". Every
 // record below is written by it.
 static void aaAuditWrite(const QString &sess, const QString &what)
@@ -1768,6 +1733,39 @@ static void aaAuditWrite(const QString &sess, const QString &what)
     f.close();
 }
 
+// Auto-answer DECLINE records, written to the same file as the answers.
+//
+// Without them a box that is declined leaves no trace, and why it was not
+// answered cannot be told. Kept small enough to stay in permanently:
+//
+//   * numbers and identifiers ONLY, never screen text, which is the person's
+//     terminal content. `prefix` is the phrase from OUR OWN configured list,
+//     not something scraped off the screen.
+//   * deduped on a caller-supplied key: the key last declined, declined again
+//     within AA_DECLINE_MIN_GAP_MS, writes nothing, however long that goes on.
+//     So a box that sits declined under a spinner writes ONE line rather than
+//     one per screen update, and the next box, for the same reason, its own.
+//     Another key is written at once: its box may wait on a quiet screen, with
+//     no later scan to write it.
+static constexpr qint64 AA_DECLINE_MIN_GAP_MS = 2000;
+
+void KSession::aaDeclineLog(const QString &key, const QString &line)
+{
+    // A recheck after an answer (aaRecheckSoon) looks again at a screen the
+    // scan its output started has seen and logged; while a prompt waits its
+    // declines would add a line every kAutoAnswerRecheckMs, longer than the gap.
+    if (m_aaRecheckDue)
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    const bool again = key == m_aaLastDeclineKey && now - m_aaLastDeclineMs < AA_DECLINE_MIN_GAP_MS;
+    m_aaLastDeclineKey = key;
+    m_aaLastDeclineMs = now;    // of this decline, written or not
+    if (again)
+        return;
+
+    aaAuditWrite(m_session ? m_session->daemonSessionId().left(8) : QString(), line);
+}
+
 // A switch's change: "<iso-time> session=<8|all> STATE <name>=<0|1>".
 static void aaAuditState(const QString &sess, const char *name, bool on)
 {
@@ -1775,10 +1773,21 @@ static void aaAuditState(const QString &sess, const char *name, bool on)
                            + (on ? QLatin1Char('1') : QLatin1Char('0')));
 }
 
-static void aaAuditLog(const QString &sess, const QString &variantId,
-                       const QString &opt1Label, bool remote)
+// An answer sent again (on a recheck, kAutoAnswerRecheckFirstMs) is the same
+// record after "RESEND n=<tries> ", n counting the answers sent for that
+// prompt, the first one included.
+static QString aaResendPrefix(int tries)
 {
-    QString what;
+    return tries > 1 ? QStringLiteral("RESEND n=") + QString::number(tries) + QLatin1Char(' ')
+                     : QString();
+}
+
+// An answer to one of Claude Code's boxes:
+//   "<iso-time> session=<8> [ai=remote] variant=<id> opt1=\"<label>\" sent=\"1\""
+static void aaAuditLog(const QString &sess, const QString &variantId,
+                       const QString &opt1Label, bool remote, int tries = 1)
+{
+    QString what = aaResendPrefix(tries);
     if (remote)
         what += QStringLiteral("ai=remote ");
     what += QStringLiteral("variant=")  + variantId;
@@ -1791,9 +1800,9 @@ static void aaAuditLog(const QString &sess, const QString &variantId,
 //   "<iso-time> session=<8> ai=<name> phrase=<id> opt1=\"<label>\" sent=\"Enter\""
 // The label is option 1's as read off the screen, the one Enter took.
 static void aaAuditPromptLog(const QString &sess, const QString &aiName,
-                             const QString &phraseId, const QString &opt1Label)
+                             const QString &phraseId, const QString &opt1Label, int tries = 1)
 {
-    QString what = QStringLiteral("ai=") + aiName;
+    QString what = aaResendPrefix(tries) + QStringLiteral("ai=") + aiName;
     what += QStringLiteral(" phrase=")  + phraseId;
     what += QStringLiteral(" opt1=\"")  + opt1Label + QLatin1Char('"');
     what += QStringLiteral(" sent=\"Enter\"");
@@ -1826,16 +1835,18 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         if (!m_autoAnswerDebounce) {
             m_autoAnswerDebounce = new QTimer(this);
             m_autoAnswerDebounce->setSingleShot(true);
-            // ~400 ms settle: the box renders in a burst then goes quiet, so we
-            // scan once output stops (mirrors the daemon's own settle window).
-            m_autoAnswerDebounce->setInterval(Konsole::kAutoAnswerSettleMs);
+            // No wait for the output to settle: a prompt is answered as soon as
+            // it is on screen. The zero-length timer only gathers the screen
+            // updates of one pass of the event loop into one scan.
+            m_autoAnswerDebounce->setInterval(0);
             connect(m_autoAnswerDebounce, &QTimer::timeout,
                     this, &KSession::runAutoAnswerScan);
         }
-        // Re-arm a debounced scan on every emulator screen update. Emulation
-        // processes PTY bytes and emits outputChanged() on DATA ARRIVAL for ALL
-        // sessions regardless of tab visibility or paint (Session::onReceiveBlock
-        // -> _emulation->receiveData), so background tabs are covered too.
+        // Scan on every emulator screen update. Emulation processes PTY bytes
+        // and emits outputChanged() for ALL sessions regardless of tab
+        // visibility or paint (Session::onReceiveBlock -> _emulation->receiveData
+        // -> showBulk, 10 to 40 ms after the data), so background tabs are
+        // covered too.
         if (m_session && m_session->emulation() && !m_autoAnswerConn) {
             m_autoAnswerConn = connect(m_session->emulation(),
                                        &Konsole::Emulation::outputChanged,
@@ -1848,9 +1859,9 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         }
         // Claude Code can show two boxes in a row whose rows are the same cell
         // for cell -- one MCP tool asked for twice, by two background agents or
-        // by two parallel calls -- and the screen between them can last tens of
-        // milliseconds, far short of the 400 ms of quiet a scan waits for, so
-        // no scan sees it and the second box reads as the one already answered.
+        // by two parallel calls -- and the screen between them can last 15 ms,
+        // within one of the emulator's screen updates, so no scan may see it
+        // and the second box would read as the one already answered.
         // While a "1" for Claude Code in this tab holds the latch, every block
         // of output is looked at as it reaches the screen (receivedData follows
         // the block into the emulator), and the latch goes once no known
@@ -1885,6 +1896,8 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         }
         if (m_autoAnswerDebounce)
             m_autoAnswerDebounce->stop();
+        if (m_aaRecheckTimer)
+            m_aaRecheckTimer->stop();
         m_aaLatchActive = false;
         m_aaLatchHash = 0;
         m_aaLatchSignature.clear();
@@ -1991,31 +2004,15 @@ void KSession::runAutoAnswerScan()
     if (rows.isEmpty())
         return;
 
+    // In a tab running Claude Code a known question with the pointer on its
+    // once-only "Yes" is answered, and nothing else is checked: the box goes
+    // once answered, and the latch below answers it once; only to answer it
+    // again must the cursor be at it. In a remote login no AI is known to run in
+    // the tab, so the screen has to show the whole box, its key hints included,
+    // at the bottom of the output with the cursor at it.
     Konsole::AutoAnswerDiag diag;
-    const Konsole::AutoAnswerMatch m = Konsole::detectAutoAnswerPrompt(rows, &diag);
+    const Konsole::AutoAnswerMatch m = Konsole::detectAutoAnswerPrompt(rows, &diag, remote);
 
-    // nrows / bottomMargin / guardFloor sit above the `!m.matched` return because
-    // the lastNonBlank scan below needs nrows; the misfire guard consumes the
-    // other two.
-    const int nrows = rows.size();
-    const int bottomMargin = qMax(12, nrows / 3);
-
-    // Anchor the misfire guard on the last NON-BLANK content row, NOT the grid
-    // height. Windows/ConPTY shells leave ~20 trailing blank rows below the live
-    // prompt (54-row grid, content only to row ~33), so `nrows` overstates where
-    // "the bottom" is and wrongly suppressed genuine bottom-anchored boxes (2370
-    // in the field log, EVERY one with lastRow == lastNonBlank). lastNonBlank is
-    // the true content bottom; a STALE box higher up still has the live prompt's
-    // real content far below it (lastNonBlank >> its lastRow), so it stays past
-    // the guardFloor and is correctly dropped. Scan backwards for the last inked
-    // row — a backwards scan for the last inked row.
-    int lastNonBlank = -1;
-    for (int i = nrows - 1; i >= 0; --i) {
-        if (!aaRowIsBlank(rows.at(i))) { lastNonBlank = i; break; }
-    }
-    const int guardFloor = lastNonBlank - bottomMargin;
-
-    // ---- ORIGINAL detection behaviour below — semantics unchanged. ----
     if (!m.matched) {
         // Only interesting when SOMETHING box-like was on screen: a known question
         // prefix that failed a predicate, or an unrecognised candidate the detector
@@ -2057,22 +2054,33 @@ void KSession::runAutoAnswerScan()
     if (remote && promptSignature != m_aaLatchSignature)
         m_aaLatchSignature.clear();
 
-    // Misfire guard: the matched box must be anchored near the CONTENT bottom
-    // (the live interactive prompt), not stale text higher up. The tolerance
-    // (bottomMargin, min 12 rows) covers the input composer / transient task
-    // list Claude renders just below the box — observed up to 8 rows below the
-    // box footer in the field log, well inside the margin. A stale box sits far
-    // above the live content bottom (lastNonBlank), fails guardFloor, and is
-    // dropped. (We snapshot only the visible screen, never scrollback history.)
-    if (m.lastRow < guardFloor) {
-        decline(QStringLiteral("guard|") + QString::number(m.regionHash),
-                QStringLiteral("DECLINE reason=below_guard_floor variant=") + m.variantId
-                    + QStringLiteral(" boxFooterRow=") + QString::number(m.lastRow)
-                    + QStringLiteral(" lastNonBlank=") + QString::number(lastNonBlank)
-                    + QStringLiteral(" rowsBelowBox=") + QString::number(lastNonBlank - m.lastRow)
-                    + QStringLiteral(" bottomMargin=") + QString::number(bottomMargin)
-                    + QStringLiteral(" gridRows=") + QString::number(nrows));
-        return;
+    // A remote login's misfire guard: the matched box must be anchored near the
+    // CONTENT bottom (the live interactive prompt), not stale text higher up.
+    // The tolerance (bottomMargin, min 12 rows) covers the input composer /
+    // transient task list Claude renders just below the box — observed up to 8
+    // rows below the box footer in the field log, well inside the margin. (We
+    // snapshot only the visible screen, never scrollback history.)
+    if (remote) {
+        const int nrows = rows.size();
+        const int bottomMargin = qMax(12, nrows / 3);
+        // The last NON-BLANK row, NOT the grid height. Windows/ConPTY shells
+        // leave ~20 trailing blank rows below the live prompt (54-row grid,
+        // content only to row ~33), so `nrows` overstates where "the bottom" is
+        // and wrongly suppressed genuine bottom-anchored boxes (2370 in the
+        // field log, EVERY one with lastRow == lastNonBlank).
+        int lastNonBlank = nrows - 1;
+        while (lastNonBlank >= 0 && aaRowIsBlank(rows.at(lastNonBlank)))
+            --lastNonBlank;
+        if (m.lastRow < lastNonBlank - bottomMargin) {
+            decline(QStringLiteral("guard|") + QString::number(m.regionHash),
+                    QStringLiteral("DECLINE reason=below_guard_floor variant=") + m.variantId
+                        + QStringLiteral(" boxFooterRow=") + QString::number(m.lastRow)
+                        + QStringLiteral(" lastNonBlank=") + QString::number(lastNonBlank)
+                        + QStringLiteral(" rowsBelowBox=") + QString::number(lastNonBlank - m.lastRow)
+                        + QStringLiteral(" bottomMargin=") + QString::number(bottomMargin)
+                        + QStringLiteral(" gridRows=") + QString::number(nrows));
+            return;
+        }
     }
 
     // In a remote login a shell line can hold a footer's words (echo 'Esc to
@@ -2084,15 +2092,13 @@ void KSession::runAutoAnswerScan()
         return;
     }
 
-    // The box has to be the one waiting for input, not rows that read as one: a
-    // box an AI reproduces in its reply, or in a remote login old output with
-    // the far end's shell line under it. While its box waits, Claude Code parks
-    // the cursor on the pointed option's row (read on every scan of 2.1.326's
-    // Bash, MCP, edit and create boxes); under a reply sits its input box, with
-    // the cursor in it. So the cursor has to be on the box or below it past
-    // blank rows only -- in a remote login also anywhere above it, where a
-    // Windows host's ConPTY may park it. A cursor not known is not at the box.
-    if (!Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, remote)) {
+    // In a remote login the box has to be the one waiting for input, not old
+    // output with the far end's shell line under it. While its box waits,
+    // Claude Code parks the cursor on the pointed option's row (read on every
+    // scan of 2.1.326's Bash, MCP, edit and create boxes). So the cursor has to
+    // be on the box, below it past blank rows only, or anywhere above it, where
+    // a Windows host's ConPTY may park it. A cursor not known is not at the box.
+    if (remote && !Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, true)) {
         decline(QStringLiteral("cursor|") + QString::number(m.regionHash),
                 QStringLiteral("DECLINE reason=cursor_not_at_prompt variant=") + m.variantId
                     + QStringLiteral(" boxRows=") + QString::number(m.questionRow) + QLatin1Char('-')
@@ -2101,9 +2107,9 @@ void KSession::runAutoAnswerScan()
     }
 
     // Per-session phrase gate. The detector matches every phrase it knows; this
-    // session answers only the ones switched on for it. Checked AFTER the misfire
-    // guard but BEFORE the one-shot latch, so a phrase enabled while its box is
-    // still on screen can still fire rather than being latched out.
+    // session answers only the ones switched on for it. Checked BEFORE the
+    // one-shot latch, so a phrase enabled while its box is still on screen can
+    // still fire rather than being latched out.
     if (!m.phraseId.isEmpty() && !m_autoAnswerEnabledPhrases.contains(m.phraseId)) {
         QStringList armed(m_autoAnswerEnabledPhrases.begin(), m_autoAnswerEnabledPhrases.end());
         armed.sort();
@@ -2127,8 +2133,27 @@ void KSession::runAutoAnswerScan()
     // stay silent until it leaves the screen (the !m.matched path above clears
     // the latch; for Claude Code in this tab, so does the first block of output
     // that leaves no known question on screen -- see setAutoAnswerEnabled) or a
-    // genuinely different box appears (-> different regionHash).
+    // genuinely different box appears (-> different regionHash). The one thing
+    // the latch lets through: the box answered still here, the same, on the
+    // recheck after an answer -- the "1" was lost -- gets "1" again, every
+    // check above passed on this screen once more (kAutoAnswerRecheckFirstMs)
+    // and the cursor at it.
+    const auto sendAgain = [&]() {
+        ++m_aaSent;
+        m_session->sendTextSynthetic(QStringLiteral("1"));
+        aaAuditLog(m_session->daemonSessionId().left(8), m.variantId, m.opt1Label, remote, m_aaSent);
+        aaRecheckSoon();
+    };
     if (m_aaLatchActive && m_aaLatchHash == m.regionHash) {
+        if (m_aaRecheckDue) {
+            // A box quoted in a reply matches too, and stays: its answers go to
+            // the input box under it, where the cursor is. While a box waits,
+            // Claude Code has the cursor on its option 1. (A remote login's
+            // cursor was looked at above.)
+            if (remote || Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, false))
+                sendAgain();
+            return;
+        }
         decline(QStringLiteral("latch|") + QString::number(m.regionHash),
                 QStringLiteral("DECLINE reason=latched_same_hash variant=") + m.variantId
                     + QStringLiteral(" hash=") + QString::number(m.regionHash));
@@ -2136,9 +2161,18 @@ void KSession::runAutoAnswerScan()
     }
 
     // In a remote login the prompt path may have answered this prompt already,
-    // with Enter, before the box's footer was drawn.
+    // with Enter, before the box's footer was drawn. On the recheck after that
+    // Enter, the box whole and still here takes "1", latched as a box from then.
     if (remote && !promptSignature.isEmpty() && promptSignature == m_aaLatchSignature
             && !m_aaLatchSignatureFromBox) {
+        if (m_aaRecheckDue) {
+            m_aaLatchActive = true;
+            m_aaLatchHash = m.regionHash;
+            m_aaLatchLocal = false;
+            m_aaLatchSignatureFromBox = true;
+            sendAgain();
+            return;
+        }
         decline(QStringLiteral("latch|") + QString::number(qHash(promptSignature)),
                 QStringLiteral("DECLINE reason=latched_same_prompt variant=") + m.variantId);
         return;
@@ -2149,14 +2183,14 @@ void KSession::runAutoAnswerScan()
     m_aaLatchLocal = !remote;
 
     // ---- INJECT the answer ------------------------------------------------
-    // Every safety condition has ALREADY been enforced above, so reaching here
-    // means ALL of: the session is enabled (top-of-function guard); a full
-    // Claude box is live and bottom-anchored (m.matched + misfire guard), with
-    // the cursor at it (the cursor check); the pointer rests on option 1 whose
-    // label is the bare once-only "Yes" with NO persistent-grant token
-    // (detector rules 4/5/5b); and this exact box has not been answered yet
-    // (one-shot latch just claimed). Injection only rides that result — it
-    // adds no new decision.
+    // Every condition has ALREADY been checked above, so reaching here means
+    // ALL of: the session is enabled (top-of-function guard); Claude Code runs
+    // in the tab, or in a remote login a whole box is drawn at the bottom of the
+    // output with the cursor at it; a known question is on screen with the
+    // pointer on option 1, which reads exactly its once-only approval ("Yes",
+    // never a standing grant); the phrase is on for this session; and this
+    // box has not been answered yet (one-shot latch just claimed). Injection
+    // only rides that result — it adds no new decision.
     //
     // Send the single byte "1" (0x31, NO carriage return) down THIS session's
     // own PTY via the SAME path a user keystroke takes: KSession::sendText ->
@@ -2172,6 +2206,8 @@ void KSession::runAutoAnswerScan()
     // "TRACK 0->1 via=scrollToEnd" transitions, one per auto-answered prompt.
     // The byte sent is identical; only the scroll side effect is dropped.
     m_session->sendTextSynthetic(QStringLiteral("1"));
+    m_aaSent = 1;
+    aaRecheckSoon();
     if (remote) {
         m_aaLatchSignature = promptSignature;
         m_aaLatchSignatureFromBox = true;
@@ -2185,7 +2221,7 @@ void KSession::runAutoAnswerScan()
            "APP-AA fired: variant=%{public}s opt1=%{public}s sent=\"1\" qrow=%d lastrow=%d cursor=%d,%d rows=%d",
            m.variantId.toUtf8().constData(),
            m.opt1Label.toUtf8().constData(),
-           m.questionRow, m.lastRow, curRow, curCol, nrows);
+           m.questionRow, m.lastRow, curRow, curCol, int(rows.size()));
 }
 
 QString KSession::aaScreenText(QStringList *rows, int *cursorRow)
@@ -2223,9 +2259,15 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
     // A question none of this program's phrases is in is its own business (a
     // menu, a choice of model); nothing is written for it. A question one of
     // them is in, when this session has that phrase off, is worth a line, as
-    // for Claude Code.
+    // for Claude Code; so is one whose option 1 is not the phrase's answer
+    // (a standing grant moved up, say), with that phrase on. Identifiers only:
+    // no screen text goes in a decline line.
     if (m.phraseId.isEmpty()) {
-        if (!m.unarmedPhraseId.isEmpty()) {
+        if (!m.answerNotFirstPhraseId.isEmpty()) {
+            aaDeclineLog(QStringLiteral("answer|") + m.answerNotFirstPhraseId,
+                         QStringLiteral("DECLINE reason=answer_not_option_1 ai=") + aiName
+                             + QStringLiteral(" phraseId=") + m.answerNotFirstPhraseId);
+        } else if (!m.unarmedPhraseId.isEmpty()) {
             QStringList armed(m_autoAnswerEnabledPhrases.begin(), m_autoAnswerEnabledPhrases.end());
             armed.sort();
             aaDeclineLog(QStringLiteral("gate|") + m.unarmedPhraseId,
@@ -2235,8 +2277,9 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
         }
         return;
     }
-    // Enter takes the pointed option, so only option 1 -- the plain yes in
-    // every prompt captured -- is ever taken. The pointer is never moved.
+    // Enter takes the pointed option, so only option 1 -- which reads the
+    // phrase's own answer, the once-only yes -- is ever taken. The pointer is
+    // never moved.
     if (!m.pointerOnFirst) {
         aaDeclineLog(QStringLiteral("pointer|") + QString::number(qHash(m.signature)),
                      QStringLiteral("DECLINE reason=pointer_not_on_option_1 ai=") + aiName
@@ -2253,8 +2296,23 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
                          + QString::number(m.lastRow) + QStringLiteral(" cursorRow=") + QString::number(cursorRow));
         return;
     }
-    // Once per prompt: a repaint of the prompt answered reads the same.
+    // Once per prompt: a repaint of the prompt answered reads the same. As for
+    // Claude Code's box, the one thing let through: the prompt answered still
+    // here, the same, on the recheck after an answer, gets Enter again, every
+    // check above passed on this screen once more (kAutoAnswerRecheckFirstMs).
+    // With the AI in this tab the cursor was not looked at, as not every program
+    // has it at its prompt, so the Enters are counted instead: a prompt quoted
+    // in a reply stays, and each would go to the input box under it.
     if (m_aaLatchSignature == m.signature) {
+        if (m_aaRecheckDue) {
+            if (!remote && m_aaSent >= Konsole::kAutoAnswerPromptTries)
+                return;
+            ++m_aaSent;
+            m_session->sendTextSynthetic(QStringLiteral("\r"));
+            aaAuditPromptLog(m_session->daemonSessionId().left(8), aiName, m.phraseId, m.option, m_aaSent);
+            aaRecheckSoon();
+            return;
+        }
         aaDeclineLog(QStringLiteral("latch|") + QString::number(qHash(m.signature)),
                      QStringLiteral("DECLINE reason=latched_same_prompt ai=") + aiName
                          + QStringLiteral(" phraseId=") + m.phraseId);
@@ -2266,7 +2324,32 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
     // Down this session's own PTY as a synthetic keypress, as the Claude Code
     // path sends its "1": no scroll side effect for a person reading history.
     m_session->sendTextSynthetic(QStringLiteral("\r"));
+    m_aaSent = 1;
+    aaRecheckSoon();
     aaAuditPromptLog(m_session->daemonSessionId().left(8), aiName, m.phraseId, m.option);
+}
+
+void KSession::aaRecheckSoon()
+{
+    if (!m_aaRecheckTimer) {
+        m_aaRecheckTimer = new QTimer(this);
+        m_aaRecheckTimer->setSingleShot(true);
+        // A scan as output starts one, but the one that may answer the prompt
+        // latched again: that prompt waits on a quiet screen, with no output
+        // to start one. A recheck that sent nothing while a prompt is still
+        // latched -- its box half redrawn, its program's name not relayed yet, a
+        // phrase off for a while -- comes again; only the latch let go, the
+        // prompt gone from the screen, ends them.
+        connect(m_aaRecheckTimer, &QTimer::timeout, this, [this]() {
+            m_aaRecheckDue = true;
+            runAutoAnswerScan();
+            m_aaRecheckDue = false;
+            if (m_autoAnswerEnabled && !m_aaRecheckTimer->isActive()
+                    && (m_aaLatchActive || !m_aaLatchSignature.isEmpty()))
+                m_aaRecheckTimer->start(Konsole::kAutoAnswerRecheckMs);
+        });
+    }
+    m_aaRecheckTimer->start(Konsole::autoAnswerRecheckDelayMs(m_aaSent));
 }
 // ---------------------------------------------------------------------------
 // Claude Code's folder-trust question, answered "Yes, I trust this folder" in

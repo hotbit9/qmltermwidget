@@ -22,37 +22,37 @@
 // App-side auto-answer permission-prompt detector.
 //
 // NOT log-only: a match here leads to a real keystroke. KSession::runAutoAnswerScan
-// feeds this detector, and on a match -- past the misfire guard, the per-session
-// phrase gate and the one-shot latch -- sends "1" via sendTextSynthetic(). The
-// session DAEMON's separate recognizer is the log-only one; it only reports
-// what it would answer and never injects. Do not conflate the two.
+// feeds this detector, and on a match -- past the per-session phrase gate and
+// the one-shot latch -- sends "1" via sendTextSynthetic(). The session DAEMON's
+// separate recognizer is the log-only one; it only reports what it would answer
+// and never injects. Do not conflate the two.
 //
 // This is the APP-SIDE recognizer: it operates on the terminal EMULATOR's
 // already-rendered visible grid (one clean text row per line, wrapping and
 // absolute-column cursor moves already resolved) rather than the raw PTY byte
-// stream. It is a faithful port of the VALIDATED structural rules of the
-// daemon's own recognizer — minus the byte-level ANSI parser and its
-// fail-closed states, which the emulator has already done for us.
+// stream.
 //
-// A match requires: one of the known question prefixes, the complete ordered
-// option set with the U+276F pointer resting on option 1, option 1's label being
-// the bare once-only "Yes" (never a "don't ask again"/"allow all"/"always"
-// grant), and (for every family except WebFetch, which renders none) a footer
-// row. A full-width U+2500 horizontal rule above the question is the usual box
-// top but is OPTIONAL — the genuine two-option "malformed command" box renders
-// none, so its absence must not reject the match. Wrapped option labels are
-// absorbed as continuation rows exactly as in the daemon.
+// In a tab running Claude Code a box is answered when one of the known
+// questions is on screen and the U+276F pointer rests on option 1 under it,
+// reading exactly that question's once-only approval ("Yes"; "Yes, run it" for
+// a dynamic workflow) -- never a "don't ask again"/"allow all" grant. That is
+// all: the number of options, the key hints and the box's place on the screen
+// are not looked at. The box is answered once each time it appears, and again
+// while it still waits with the cursor at it (kAutoAnswerRecheckFirstMs). In a
+// remote login, where no AI is known to run, the key hints have to be drawn as
+// well, and KSession checks where the box and the cursor are.
 //
 // The detector is PURE (no view dependency): it takes a visible-screen snapshot
-// and returns a match. The debounce/latch/enabled-gate and the log-only output
+// and returns a match. The scan scheduling/latch/enabled-gate and the log
 // live in the driver (KSession).
 //
-// That structural match is Claude Code's alone. The other AI command-line
-// programs (Codex, Gemini CLI, Copilot CLI, Antigravity CLI) are answered by the
-// second path below, matchAutoAnswerPrompt: the question is found with
-// find_prompt and question_contains from shared/prompt_block.cpp, the same code
-// the daemon answers listed questions with, and the answer is Enter on the
-// option the pointer already rests on, which has to be option 1.
+// That match is Claude Code's alone. The other AI command-line programs
+// (Codex, Gemini CLI, Copilot CLI, Antigravity CLI) are answered by the second
+// path below, matchAutoAnswerPrompt: the question is found with find_prompt and
+// question_contains from shared/prompt_block.cpp, the same code the daemon
+// answers listed questions with, and the answer is Enter on the option the
+// pointer already rests on, which has to be option 1, reading the phrase's own
+// answer.
 //
 // A third path answers one question only, Claude Code's folder trust, whose
 // answer is not option 1: detectClaudeTrustPrompt and claudeTrustStep, for
@@ -68,18 +68,8 @@
 namespace Konsole
 {
 
-// Result of a structural scan. `matched` false => no live box on the grid.
-// questionRow / lastRow are visible-screen row indices (0 = top visible row);
-// the driver uses them for the bottom-anchor misfire guard. regionHash is a
-// per-box latch key derived from the command-context rows ABOVE the question
-// down through the option/footer rows, so a genuinely different box (a different
-// command — even one that renders Bash's identical generic two-option text) gets
-// a distinct hash and re-fires, while repaints of the SAME box stay identical.
-/// One user-facing trigger PHRASE. Several internal variants can share a phrase:
-/// "Do you want to proceed?" is registered in both a 3-option and a 2-option
-/// shape, but the user sees -- and enables/disables -- one entry. Grouping by
-/// phrase is what makes the settings list match what people actually read on
-/// screen instead of exposing the matcher's internals.
+/// One user-facing trigger PHRASE: the question, as people read it on screen,
+/// that the user enables or disables.
 struct AutoAnswerPhrase {
     QString id;              // stable key; survives editing `text`. Its prefix names the AI: see AutoAnswerAi.
     QString text;            // the question prefix shown in settings
@@ -119,10 +109,10 @@ const AutoAnswerAi *autoAnswerAiOfProgram(const QString &program);
 QVector<AutoAnswerPhrase> autoAnswerDefaultPhrases();
 
 /// Replace the live phrase list with the user's edited one. Claude Code's
-/// phrases -- and those with no known prefix -- become the structural
-/// detector's variants: built-in ones keep their tuned option-count/label/footer
-/// flags; unknown ones are registered in both option-count shapes with a bare
-/// "Yes" and a required footer. Every phrase is kept for autoAnswerPhrasesOf.
+/// phrases -- and those with no known prefix -- become detectAutoAnswerPrompt's
+/// variants: built-in ones keep their option-1 label and key-hint flag; unknown
+/// ones are answered on a bare "Yes", with key hints needed in a remote login.
+/// Every phrase is kept for autoAnswerPhrasesOf.
 /// Ignores blank prefixes. It refuses to leave Claude Code's detector empty;
 /// the other programs' phrases are taken as given, an empty list included.
 void setAutoAnswerPhrases(const QVector<AutoAnswerPhrase> &phrases);
@@ -147,9 +137,10 @@ QVector<AutoAnswerPhrase> autoAnswerRemotePhrases();
 /// what the daemon matches too.
 struct AutoAnswerPromptMatch {
     bool    prompt   = false;    // a question with options is on screen
-    bool    matched  = false;    // an armed phrase is in its question and the pointer rests on option 1
+    bool    matched  = false;    // an armed phrase is in its question and the pointer rests on option 1, its answer
     QString phraseId;            // the phrase that matched, first in list order
     QString unarmedPhraseId;     // when nothing matched: the first phrase in the question that this session has off
+    QString answerNotFirstPhraseId;  // when nothing matched: the first armed phrase in the question whose answer is not option 1
     bool    pointerOnFirst = false;
     QString option;              // option 1's label as read, for the audit line
     QString signature;           // the question and the option lines as read: the one-shot latch key
@@ -158,12 +149,13 @@ struct AutoAnswerPromptMatch {
 };
 
 /// Match `phrases` against the question on `screen`. A phrase counts when it is
-/// in `armed` and question_contains finds its text (with its own setApart);
-/// the answer is then Enter, which takes the pointed option, so a match is
-/// reported only with the pointer on option 1 -- every program opens its
-/// prompts there, and option 1 is the plain yes in every captured one. The
-/// pointer is never moved and no digit is typed: the pointer's place is the
-/// whole of the safety here.
+/// in `armed`, question_contains finds its text (with its own setApart) and,
+/// for a built-in phrase, its answer as captured -- the once-only "Allow" or
+/// "Yes" -- names option 1 (answer_names_option). The answer is then Enter,
+/// which takes the pointed option, so a match is reported only with the
+/// pointer on option 1 -- every program opens its prompts there. The pointer is
+/// never moved and no digit is typed. A phrase the person wrote names no answer
+/// and is taken on option 1 whatever it reads.
 AutoAnswerPromptMatch matchAutoAnswerPrompt(const QString &screen,
                                             const QVector<AutoAnswerPhrase> &phrases,
                                             const QSet<QString> &armed);
@@ -189,15 +181,23 @@ bool autoAnswerKeyHintRow(const QString &row);
 /// for clearing the one-shot latches once an answered prompt has gone.
 bool autoAnswerPromptOnScreen(const QString &screen);
 
+// Result of a scan. `matched` false => no box to answer on the grid.
+// questionRow / lastRow are visible-screen row indices (0 = top visible row);
+// the driver checks the box's place with them in a remote login, and the cursor's
+// before it answers one box again. regionHash is a per-box latch key derived from
+// the command-context rows ABOVE the question down through the option/footer rows,
+// so a genuinely different box (a different command — even one that renders Bash's
+// identical generic two-option text) gets a distinct hash and re-fires, while
+// repaints of the SAME box stay identical.
 struct AutoAnswerMatch {
     bool    matched     = false;
     QString variantId;              // e.g. "claude.edit"
     QString phraseId;               // grouping key; see AutoAnswerPhrase
-    QString opt1Label;              // the bare approval label (always "Yes")
+    QString opt1Label;              // option 1's label: "Yes", or "Yes, run it"
     quint32 regionHash  = 0;
     int     questionRow = -1;
-    int     lastRow     = -1;       // last consumed row (footer, or last option)
-    int     footerRow   = -1;       // the footer's row, -1 when none was drawn (WebFetch)
+    int     lastRow     = -1;       // the key hints' row, or the last option row
+    int     footerRow   = -1;       // the key hints' row, -1 when none is drawn under the options
     bool    mcpTool     = false;    // the box is for an MCP tool, its "(MCP)" row in view (claude_mcp_tool_box)
 };
 
@@ -229,26 +229,31 @@ struct AutoAnswerDiag {
 };
 
 // Scan the emulator's visible-screen rows (each a full-width row, blanks as
-// U+0020, box/pointer glyphs verbatim) for a live Claude permission box. Scans
-// bottom-up so it locks onto the lowest (live) box if a stale one is still
-// visible higher on the screen. Side-effect free.
+// U+0020, box/pointer glyphs verbatim) for a Claude Code permission box to
+// answer. Scans bottom-up so it locks onto the lowest (live) box if a stale one
+// is still visible higher on the screen. With `remoteLogin` the box's key hints
+// have to be drawn under its options too (not for WebFetch's box, which has
+// none). Side-effect free.
 AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
-                                       AutoAnswerDiag *diag = nullptr);
+                                       AutoAnswerDiag *diag = nullptr,
+                                       bool remoteLogin = false);
 
 // Whether `rows` holds a screen and none of its rows starts with a question
 // detectAutoAnswerPrompt knows: the box last answered has left the screen, if
 // only for one redraw. Claude Code takes the "1" and can draw the next box tens
 // of milliseconds later, and when the same tool asks again (two background
 // agents or two parallel calls of one MCP tool) that box's rows can be the
-// answered one's cell for cell, so a scan, which waits for output to settle,
-// cannot tell the two apart. KSession looks at every block of output for this
-// while a "1" for Claude Code in the tab holds its one-shot latch, and lets the
-// latch go. Side-effect free.
+// answered one's cell for cell. A scan comes with the emulator's screen
+// updates, which gather 10 to 40 ms of output each, and the screen between the
+// two boxes can last 15 ms, so no scan may see it. KSession looks at every
+// block of output for this while a "1" for Claude Code in the tab holds its
+// one-shot latch, and lets the latch go. Side-effect free.
 bool autoAnswerQuestionGone(const QVector<QString> &rows);
 
-/// How long a tab's output has to be still before KSession looks at its screen:
-/// a box is drawn in a burst, then the screen is quiet (the session daemon
-/// waits the same).
+/// How long a tab's output has to be still before KSession looks for Claude
+/// Code's folder-trust question (runClaudeTrustScan), and after a key it sent
+/// there: a box is drawn in a burst, then the screen is quiet (the session
+/// daemon waits the same). Permission prompts are looked for at once.
 constexpr int kAutoAnswerSettleMs = 400;
 /// A session the daemon keeps learns its foreground program up to two seconds
 /// late, and a question can come as its program starts: while the foreground is
@@ -256,6 +261,36 @@ constexpr int kAutoAnswerSettleMs = 400;
 /// apart, unless output starts a fresh one first.
 constexpr int kAutoAnswerFgRetries = 3;
 constexpr int kAutoAnswerFgRetryMs = 1000;
+
+/// An answer sent as soon as its prompt is drawn can be lost: twice Claude Code
+/// took no "1", one sent 17 ms after its box matched, and each box then waited
+/// on a quiet screen, latched, with no second try, for over half a minute
+/// (measured on the MacBook Pro, 2026-12-15). So after every answer KSession
+/// looks at the screen again, kAutoAnswerRecheckFirstMs after the first answer
+/// to a prompt and kAutoAnswerRecheckMs after each later one, and while the
+/// prompt answered is still there, the same, and waiting, it answers it again.
+/// The looks end when it leaves the screen or another takes its place.
+///
+/// Still there is not yet waiting: an AI's reply that quotes a prompt reads the
+/// same and stays, and every answer goes to the input box under it. Claude Code
+/// has the cursor on option 1 while its box waits (in every recording of one,
+/// core/autoanswer_fixtures, and as read off live tabs), so its box is answered
+/// again only with the cursor at it (autoAnswerCursorAtPrompt), and then there
+/// is no last try: a box is never left waiting.
+constexpr int kAutoAnswerRecheckFirstMs = 1000;
+constexpr int kAutoAnswerRecheckMs = 5000;
+/// The other programs' cursor says nothing as sure: Antigravity CLI leaves it
+/// on its status line, under the prompt and out of it. Their prompts get this
+/// many answers at most, the first one included -- except in a remote login,
+/// where each answer needs the cursor at the prompt anyway.
+constexpr int kAutoAnswerPromptTries = 3;
+
+/// How long after the `answersSent`-th answer to one prompt KSession looks
+/// at the screen again.
+inline int autoAnswerRecheckDelayMs(int answersSent)
+{
+    return answersSent <= 1 ? kAutoAnswerRecheckFirstMs : kAutoAnswerRecheckMs;
+}
 
 /// Whether Claude Code's folder-trust question is answered "Yes, I trust this
 /// folder" in every tab, those the person opened included, whether or not
@@ -282,11 +317,12 @@ struct ClaudeTrustMatch {
 
 /// Look for the trust question on the emulator's visible rows (as
 /// detectAutoAnswerPrompt takes them). A match needs every part of the box as
-/// Claude Code 2.1.318 draws it and 2.1.332 still words it: the "Accessing
+/// Claude Code 2.1.318, 2.1.332 and 2.1.348 draw it: the "Accessing
 /// workspace:" title above the question; between the question and the options
 /// nothing but the question, "Claude Code'll be able to read, edit, and execute
-/// files here." (with the home folder's added sentence or without) and
-/// "Security guide" -- so a box that lists hooks, MCP servers, approved tools or
+/// files here.", the home folder's added sentence or not, "Files here can run
+/// code and change settings without asking." or not, and "Security guide", with
+/// its address (https://code.claude.com/docs/en/security) or without -- so a box that lists hooks, MCP servers, approved tools or
 /// other settings of the folder's own does not match; exactly "No, exit" then
 /// "Yes, I trust this folder", in one column, the pointer on one of them; and
 /// the key hints under them as the last row with ink on screen. The bottom-most

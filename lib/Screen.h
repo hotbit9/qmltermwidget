@@ -48,6 +48,7 @@ namespace Konsole
 
 class TerminalCharacterDecoder;
 class HistoryRepaintFilter;
+class HistoryReprint;
 
 /**
     \brief An image of characters with associated attributes.
@@ -450,11 +451,13 @@ public:
      * Keep a program's repaint out of history. A program drawing in the main
      * screen may redraw all of its output after erasing only the visible
      * rows; when that output is taller than the window, its top part scrolls
-     * into history a second time, right after the first copy. While this is
-     * on, a run of lines that repeats the newest lines of history line for
-     * line is left out of history (see HistoryRepaintFilter in Screen.cpp for
-     * the rules). The screen itself is never changed. Lines are held while
-     * that is decided; turning this off commits every held line.
+     * into history a second time. While this is on, what a program prints
+     * after it went back to the first row its output has on the screen is
+     * compared with history, and the rows that repeat it are left out (see
+     * HistoryRepaintFilter and HistoryReprint in Screen.cpp for the rules).
+     * Any other output goes into history whatever it reads. The screen itself
+     * is never changed. Lines are held while that is decided; turning this
+     * off decides about them first (flushHeldHistory()).
      */
     void setSkipRepaintedHistory(bool on);
     bool skipRepaintedHistory() const { return _repaintFilter != nullptr; }
@@ -465,8 +468,20 @@ public:
      * how long lines have been held can tell a new hold from the old one.
      */
     quint64 heldHistoryGeneration() const;
-    /** Commit every held line to history, in the order it arrived. */
+    /**
+     * Decide about the held lines now: they are left out if the rest of what
+     * they repeat is on the screen, else committed in the order they arrived.
+     */
     void flushHeldHistory();
+    /**
+     * A program that keeps the terminal to itself started, or ended, as its
+     * turning focus reporting on and off tells. What it prints as it starts
+     * may be a conversation it resumes: the parts of it that history already
+     * holds are left out (see HistoryReprint in Screen.cpp for the rules),
+     * whether or not setSkipRepaintedHistory() is on yet.
+     */
+    void programStarted();
+    void programEnded();
 
     // ---- HistoryScroll mutation tracking (Mac-authoritative scrollback) ----
     //
@@ -662,10 +677,11 @@ public:
 
     /**
      * Returns the number of lines that went into history without the image
-     * scrolling, since the last call to resetLateHistoryLines(): lines held
-     * back by setSkipRepaintedHistory() and committed later. The live screen
-     * sits that much further down, so a window following the output moves
-     * down with it.
+     * scrolling, since the last call to resetLateHistoryLines(): held lines
+     * (hasHeldHistory()) committed later, and rows a resize brought back from
+     * history to the screen that return there as a program prints over them.
+     * The live screen sits that much further down, so a window following the
+     * output moves down with it.
      */
     int lateHistoryLines() const { return _lateHistoryLines; }
     void resetLateHistoryLines() { _lateHistoryLines = 0; }
@@ -735,6 +751,18 @@ private:
     // Put one line into HistoryScroll, with the counters and selection shift
     // every history append needs. hasScroll() must be true.
     void commitHistLine(const QVector<Character>& cells, bool wrapped);
+    // The same by way of _repaintFilter, when there is one.
+    // `printedAgain`: the line is of a print from the program's first row on.
+    // True once that print has ended its repeat, or has a line in history: what
+    // follows can only repeat the print itself.
+    bool offerHistLine(const QVector<Character>& cells, bool wrapped, bool printedAgain);
+    void flushRepaintFilter();
+    // See HistoryReprint. `top` is the row the print begins at.
+    void cursorMovedFrom(int row);
+    void beginReprint(int top, bool starting);
+    void finishReprint();
+    bool isRowRecorded(int y) const;
+    void forgetRecordedRows(int from, int to);
     // Re-read the newest history into _repaintFilter (see _repaintFilterStale).
     void refillRepaintFilter();
 
@@ -781,6 +809,22 @@ private:
     // restored rows): it is refilled from history before the next line.
     std::unique_ptr<HistoryRepaintFilter> _repaintFilter;
     bool _repaintFilterStale = false;
+    // Set from the start of a print that may repeat older text until what of
+    // it goes into history is decided.
+    std::unique_ptr<HistoryReprint> _reprint;
+    quint64 _reprintSteps = 0;      // see heldHistoryGeneration()
+    // For each row of the screen, the hash of the text it had when history
+    // was found to hold that text already, 0 for none; empty when all are.
+    QVector<quint64> _recordedRows;
+    // The same of the screen's rows, from the top, that a repaint printed and
+    // that may repeat the newest lines of history: only those go by
+    // _repaintFilter.
+    QVector<quint64> _printedRows;
+    // Rows of the screen, from the top, that a resize brought back from history.
+    int _rowsFromHistory = 0;
+    // First row on the screen of the running program's output: 0 once that
+    // fills the screen, -1 while none said that it started.
+    int _programTop = -1;
 
     // History mutation counters used by the Mac-authoritative scrollback
     // delta/snapshot push pipeline. See historyAppendCounter() above for the

@@ -294,14 +294,16 @@ public:
   /**
    * Leave a program's repaint out of the primary screen's history: see
    * Screen::setSkipRepaintedHistory(). Set while an AI tool is in the
-   * foreground. Lines the screen holds while it decides are committed when
-   * this is turned off, or after a short while without a decision.
+   * foreground. Lines the screen holds meanwhile are decided about -- into
+   * history, or left out as a repeat of it -- when this is turned off, or once
+   * output has been quiet for a short while.
    */
   void setSkipRepaintedHistory(bool on);
 
   /**
-   * Commit every line the primary screen holds back from history, and tell
-   * the history observers and views. Done before history is saved.
+   * Decide now about every line the primary screen holds back from history
+   * (Screen::flushHeldHistory()), and tell the history observers and views.
+   * Done before history is saved.
    */
   void flushHeldHistory();
 

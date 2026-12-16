@@ -32,8 +32,7 @@ namespace Konsole
 {
 
 // ---------------------------------------------------------------------------
-// Special glyphs (same as the daemon recognizer). BMP => one QChar. (The
-// U+2500 box-top rule is no longer a gating glyph — see matchVariantAtRow (1).)
+// Special glyphs (same as the daemon recognizer). BMP => one QChar.
 // ---------------------------------------------------------------------------
 static constexpr char16_t GLYPH_POINTER = 0x276F;  // ❯ selection pointer
 
@@ -47,28 +46,26 @@ static constexpr char16_t GLYPH_POINTER = 0x276F;  // ❯ selection pointer
 static constexpr int kRegionContextRows = 8;
 
 // ---------------------------------------------------------------------------
-// Agent prompt-variant registry. Ported from the session daemon's own registry
-// and widened to every captured family
-// (docs/auto-answer-fixtures/CAPTURES2.txt/CAPTURES3):
-//   * Bash "Do you want to proceed?"  N=3 (Yes / always-allow / No) and the
-//     genuine two-option N=2 (Yes / No). N=3 is tried first; the extra-options
-//     guard keeps N=2 off a 3-option box.
-//   * Edit  "Do you want to make this edit <file>?"  (footer present)
-//   * Write "Do you want to create <file>?"          (footer present)
-//   * WebFetch "Do you want to allow Claude to fetch this content?"
-//     — renders NO footer at all, so requireFooter=false for this family.
-//   * Workflow "Run a dynamic workflow?"  (footer present) -- option 1 is
-//     "Yes, run it", the one family whose option 1 is not a bare "Yes".
-// In ALL families option 1 is the once-only approval with the pointer on it;
-// the bulk/persistent grant sits at option 2, which we never select.
+// Claude Code's permission questions. A box is answered when one of these
+// questions is on screen with the pointer on its option 1 and that option reads
+// exactly opt1Label -- the once-only approval. The standing grants ("Yes, and
+// don't ask again ...", "Yes, allow all edits ...") come after it, and an
+// option 1 that carried one would not read opt1Label, so it is never taken.
+// Nothing else about the box is looked at in a tab running Claude Code: not how
+// many options it has, not its key hints, not where it sits on the screen.
+//   * Bash     "Do you want to proceed?"
+//   * Edit     "Do you want to make this edit <file>?"
+//   * Write    "Do you want to create <file>?" / "Do you want to overwrite <file>?"
+//   * WebFetch "Do you want to allow Claude to fetch this content?" -- draws no
+//     key hints at all, which only a remote login's check below them minds.
+//   * Workflow "Run a dynamic workflow?" -- option 1 is "Yes, run it".
 // ---------------------------------------------------------------------------
 struct AAVariant {
-    QString id;
-    QString phraseId;         // groups the N=2/N=3 shapes of one phrase
+    QString id;               // named in the audit log
+    QString phraseId;         // the phrase the person switches on and off
     QString questionPrefix;   // matched against the trimmed/normalized row
-    int     optionCount = 0;
-    QString opt1Label;        // exact bare approval label
-    bool    requireFooter = true;
+    QString opt1Label;        // option 1's label, exactly
+    bool    requireFooter = true;   // in a remote login: key hints are drawn under the options
 };
 
 // Compile-time descriptor for the BUILT-IN variants. Kept as a POD table so the
@@ -78,7 +75,6 @@ struct AAVariantDef {
     const char *id;
     const char *phraseId;
     const char *questionPrefix;
-    int         optionCount;
     const char *opt1Label;
     bool        requireFooter;
 };
@@ -87,25 +83,15 @@ struct AAVariantDef {
 // (AutoAnswerAi). A list saved before the prefixes existed holds the bare ids
 // ("proceed"); the app gives them the prefix when it loads the list.
 static const AAVariantDef kDefaultVariantDefs[] = {
-    { "claude.bash.proceed.N=3", "claude.proceed",   "Do you want to proceed?",              3, "Yes", true  },
-    { "claude.bash.proceed.N=2", "claude.proceed",   "Do you want to proceed?",              2, "Yes", true  },
-    { "claude.edit",             "claude.edit",      "Do you want to make this edit",        3, "Yes", true  },
-    { "claude.create",           "claude.create",    "Do you want to create",                3, "Yes", true  },
-    // Write over an EXISTING file. Same Write-tool family as claude.create, so the
-    // same option-1 label and footer requirement. Registered in both option-count
-    // shapes because the box was reported only as text ("Do you want to overwrite
-    // <path>?") with its option set uncaptured. Listing both is free -- the
-    // extra-options guard rejects N=2 against a 3-option box, exactly as it already
-    // disambiguates the two claude.bash.proceed entries.
-    { "claude.overwrite.N=3",    "claude.overwrite", "Do you want to overwrite",             3, "Yes", true  },
-    { "claude.overwrite.N=2",    "claude.overwrite", "Do you want to overwrite",             2, "Yes", true  },
-    { "claude.webfetch",         "claude.webfetch",  "Do you want to allow Claude to fetch", 3, "Yes", false },
-    // Claude Code's dynamic-workflow confirmation. Its option 1 is "Yes, run it",
-    // NOT the bare "Yes" every other box uses -- which is why this shape was
-    // silently unmatchable before opt1 became a PREFIX test (see rule 5 below).
-    // Field-reported 2026-08-25: fires constantly while running heavy work, so
-    // every workflow prompt was declined.
-    { "claude.workflow",         "claude.workflow",  "Run a dynamic workflow?",              3, "Yes, run it", true },
+    { "claude.bash.proceed", "claude.proceed",   "Do you want to proceed?",              "Yes",         true  },
+    { "claude.edit",         "claude.edit",      "Do you want to make this edit",        "Yes",         true  },
+    { "claude.create",       "claude.create",    "Do you want to create",                "Yes",         true  },
+    // Write over an EXISTING file: the Write tool's box, as claude.create. Reported
+    // as text only ("Do you want to overwrite <path>?"), its options uncaptured.
+    { "claude.overwrite",    "claude.overwrite", "Do you want to overwrite",             "Yes",         true  },
+    { "claude.webfetch",     "claude.webfetch",  "Do you want to allow Claude to fetch", "Yes",         false },
+    // Claude Code's dynamic-workflow confirmation (field-reported 2026-08-25).
+    { "claude.workflow",     "claude.workflow",  "Run a dynamic workflow?",              "Yes, run it", true  },
 };
 
 // The other programs' phrases, in the order Settings lists the programs. Each
@@ -118,23 +104,40 @@ static const AAVariantDef kDefaultVariantDefs[] = {
 // between the question and the options -- Codex the tool's arguments, Gemini CLI
 // and Antigravity CLI an explanation -- so the question is one paragraph
 // further up than usual.
+//
+// `answer` is the option the prompt is answered with, as its label reads on
+// that screen (and as the daemon's rule list, tabAnswerDefaultRules in
+// app/sessionmanagerbackend.cpp, names it): the once-only yes of a tool or
+// command prompt, the plain yes of a trust prompt. It has to be option 1, where
+// the pointer opens, since Enter takes the pointed option.
 struct AAPhraseDef {
     const char *id;
     const char *text;
     bool        apart;
+    const char *answer;
 };
 
 static const AAPhraseDef kOtherDefaultPhrases[] = {
-    { "codex.tool",          "Allow the",                                   true  },
-    { "codex.trust",         "Trust this folder?",                           false },
-    { "gemini.trust",        "Do you trust the files in this folder?",       true  },
-    { "copilot.command",     "Do you want to run this command?",             false },
-    { "copilot.tool",        "Do you want to use this tool?",                false },
-    { "copilot.trust",       "Do you trust the files in this folder?",       false },
-    { "antigravity.command", "Run this command?",                            false },
-    { "antigravity.tool",    "Allow calling this tool?",                     false },
-    { "antigravity.trust",   "Do you trust the contents of this project?",   true  },
+    { "codex.tool",          "Allow the",                                   true,  "Allow"                    },
+    { "codex.trust",         "Trust this folder?",                           false, "Trust and continue"       },
+    { "gemini.trust",        "Do you trust the files in this folder?",       true,  "Trust folder"             },
+    { "copilot.command",     "Do you want to run this command?",             false, "Yes"                      },
+    { "copilot.tool",        "Do you want to use this tool?",                false, "Yes"                      },
+    { "copilot.trust",       "Do you trust the files in this folder?",       false, "Yes"                      },
+    { "antigravity.command", "Run this command?",                            false, "Yes, run command"         },
+    { "antigravity.tool",    "Allow calling this tool?",                     false, "Yes, allow tool call"     },
+    { "antigravity.trust",   "Do you trust the contents of this project?",   true,  "Yes, I trust this folder" },
 };
+
+// The option a built-in phrase of another program is answered with, or empty
+// for a phrase the person wrote, whose screen nobody captured: that one is
+// answered on option 1 whatever it reads.
+static QString aaPhraseAnswer(const QString &id)
+{
+    for (const AAPhraseDef &d : kOtherDefaultPhrases)
+        if (id == QLatin1String(d.id)) return QString::fromLatin1(d.answer);
+    return QString();
+}
 
 // The same table as app/qml/AiCatalog.js; keep the two in step.
 static const AutoAnswerAi kAis[] = {
@@ -176,7 +179,6 @@ static AAVariant aaFromDef(const AAVariantDef &d)
     v.id             = QString::fromLatin1(d.id);
     v.phraseId       = QString::fromLatin1(d.phraseId);
     v.questionPrefix = QString::fromLatin1(d.questionPrefix);
-    v.optionCount    = d.optionCount;
     v.opt1Label      = QString::fromLatin1(d.opt1Label);
     v.requireFooter  = d.requireFooter;
     return v;
@@ -197,16 +199,11 @@ QVector<AutoAnswerPhrase> autoAnswerDefaultPhrases()
 {
     // Derived from the built-in descriptor table rather than hand-listed, so a
     // variant added there can never go missing from the settings list. Table
-    // order is display order; the N=2/N=3 pairs collapse to one shared phrase.
+    // order is display order.
     QVector<AutoAnswerPhrase> out;
     for (const AAVariantDef &d : kDefaultVariantDefs) {
-        const QString pid = QString::fromLatin1(d.phraseId);
-        bool seen = false;
-        for (const AutoAnswerPhrase &p : out)
-            if (p.id == pid) { seen = true; break; }
-        if (seen) continue;
         AutoAnswerPhrase p;
-        p.id = pid;
+        p.id = QString::fromLatin1(d.phraseId);
         p.text = QString::fromLatin1(d.questionPrefix);
         p.defaultEnabled = true;
         out.append(p);
@@ -281,17 +278,12 @@ static bool asciiStartsWith(const QString &row, const QString &prefix)
 
 /// Replace the live variant set from the user's phrase list.
 ///
-/// A built-in phrase keeps the flags its box actually needs -- option count,
-/// option-1 label, and whether a footer must have rendered (WebFetch draws
-/// none) -- so editing its TEXT retunes the match without losing those. Only
-/// the prefix is taken from the caller.
+/// A built-in phrase keeps its option-1 label and whether a remote login needs
+/// its key hints (WebFetch draws none), so editing its TEXT retunes the match
+/// without losing those. Only the prefix is taken from the caller.
 ///
-/// A phrase with no built-in counterpart is registered in BOTH the 3-option and
-/// 2-option shapes with a bare "Yes" and a required footer. That covers the box
-/// layouts Claude actually renders without asking the user for internals they
-/// cannot see, and requiring the footer keeps a half-drawn box from matching --
-/// deliberately stricter than WebFetch's built-in exemption, which is not
-/// extended to user rules.
+/// A phrase with no built-in counterpart is answered on a bare "Yes", with key
+/// hints needed in a remote login, as most of Claude Code's boxes are.
 ///
 /// Enablement is NOT applied here: the matcher keeps knowing every phrase, and
 /// each session filters by its own enabled set (see KSession::runAutoAnswerScan).
@@ -320,16 +312,13 @@ void setAutoAnswerPhrases(const QVector<AutoAnswerPhrase> &phrases)
         }
         if (builtin)
             continue;
-        for (int n : {3, 2}) {              // N=3 first: the extra-options guard
-            AAVariant v;                    // rejects N=2 against a 3-option box
-            v.id             = p.id + QStringLiteral(".N=") + QString::number(n);
-            v.phraseId       = p.id;
-            v.questionPrefix = p.text;
-            v.optionCount    = n;
-            v.opt1Label      = QStringLiteral("Yes");
-            v.requireFooter  = true;
-            next.append(v);
-        }
+        AAVariant v;
+        v.id             = p.id;
+        v.phraseId       = p.id;
+        v.questionPrefix = p.text;
+        v.opt1Label      = QStringLiteral("Yes");
+        v.requireFooter  = true;
+        next.append(v);
     }
     // The other programs' phrases take effect whatever Claude Code's list
     // holds: the refusal below to leave the structural detector empty is
@@ -463,6 +452,18 @@ AutoAnswerPromptMatch matchAutoAnswerPrompt(const QString &screen,
     for (const AutoAnswerPhrase &p : phrases) {
         if (p.text.trimmed().isEmpty()) continue;
         if (!question_contains(text, block, p.text.toStdString(), p.setApart)) continue;
+        // The phrase's own answer has to be option 1, the one Enter takes with
+        // the pointer there: an option 1 that reads otherwise -- a standing
+        // grant, or another program's prompt asking the same question (Gemini
+        // CLI and Copilot CLI both ask "Do you trust the files in this
+        // folder?") -- is not this phrase's to answer. Worth a line only when
+        // the phrase is on.
+        const QString answer = aaPhraseAnswer(p.id);
+        if (!answer.isEmpty() && !answer_names_option(block, 0, answer.toStdString())) {
+            if (armed.contains(p.id) && out.answerNotFirstPhraseId.isEmpty())
+                out.answerNotFirstPhraseId = p.id;
+            continue;
+        }
         if (!armed.contains(p.id)) {
             if (out.unarmedPhraseId.isEmpty()) {
                 out.unarmedPhraseId = p.id;
@@ -472,6 +473,7 @@ AutoAnswerPromptMatch matchAutoAnswerPrompt(const QString &screen,
         }
         out.phraseId = p.id;
         out.unarmedPhraseId.clear();
+        out.answerNotFirstPhraseId.clear();
         out.matched = out.pointerOnFirst;
         apart = p.setApart;
         break;
@@ -548,26 +550,12 @@ bool autoAnswerCursorAtPrompt(const QVector<QString> &rows, int firstRow, int la
     return true;
 }
 
-// First inked (non-blank) column of a RAW row, or -1 if the row is blank. Used
-// to confirm a continuation row is indented DEEPER than its option row.
-// Max wrapped rows one option's label may span. Generous: option 2 embeds the
-// entire command being approved, which wraps arbitrarily on long one-liners.
-static constexpr int kMaxContinuationRows = 24;
-
-// The row Claude Code draws under the options when the box is too short for
-// its whole command: "↑ 10 more lines", at the options' own column. It ends the
-// option set as a blank row does, and the footer follows it.
-static bool isMoreLinesRow(const QString &nr)
-{
-    static const QRegularExpression re(QStringLiteral("^[↑↓] \\d+ more lines?$"));
-    return re.match(nr).hasMatch();
-}
-
 // How far below the question the option block may start. The dynamic-workflow
 // box puts ~15 rows of description in between; 40 leaves headroom without
 // letting a scan wander into an unrelated box further down the grid.
 static constexpr int kMaxQuestionToOptionRows = 40;
 
+// First inked (non-blank) column of a RAW row, or -1 if the row is blank.
 static int firstInkCol(const QString &raw)
 {
     for (int i = 0; i < raw.size(); ++i) {
@@ -577,12 +565,23 @@ static int firstInkCol(const QString &raw)
     return -1;
 }
 
-// The box footer ("Esc to cancel · Tab to amend · …"). Same heuristic both
-// closes the option walk and proves the full box drew.
+// The row Claude Code draws under the options when the box is too short for
+// its whole command: "↑ 10 more lines", at the options' own column. It ends the
+// options as a blank row does, and the key hints follow it.
+static bool isMoreLinesRow(const QString &nr)
+{
+    static const QRegularExpression re(QStringLiteral("^[↑↓] \\d+ more lines?$"));
+    return re.match(nr).hasMatch();
+}
+
+// The box's key hints: "Esc to cancel · Tab to amend · …", and since Claude
+// Code 2.1.345 or so "tab to amend · … · esc to cancel", so in either case. The
+// folder-trust question's are told by this too.
 static bool isFooterRow(const QString &norm)
 {
-    return norm.contains(QLatin1String("Esc")) &&
-           norm.contains(QLatin1String("cancel"));
+    static const QRegularExpression esc(QStringLiteral("\\besc(ape)?\\b"),
+                                        QRegularExpression::CaseInsensitiveOption);
+    return norm.contains(QLatin1String("cancel"), Qt::CaseInsensitive) && esc.match(norm).hasMatch();
 }
 
 struct ParsedOption { bool ok = false; bool pointer = false; int num = 0; QString label; };
@@ -623,166 +622,66 @@ static quint32 fnv1a(const QString &s)
 }
 
 // ===========================================================================
-// Structural matcher
+// Claude Code's boxes
 // ===========================================================================
 
-// Try ONE variant with its question already located at row `qrow`. Returns true
-// and fills `out` on a full structural match. (Ports the daemon recognizer's
-// per-variant match.)
-static bool matchVariantAtRow(const QVector<QString> &rows, int qrow,
-                              const AAVariant &v, AutoAnswerMatch &out,
-                              AutoAnswerDiag *diag = nullptr)
+// Try ONE variant with its question at row `qrow`: option 1 under it, with the
+// pointer on it and reading exactly v.opt1Label. In a remote login
+// (`remoteLogin`) the box's key hints have to be drawn under the options as
+// well, unless its box draws none: there the screen is all there is to go by,
+// as no AI is known to run in the tab.
+static bool matchVariantAtRow(const QVector<QString> &rows, int qrow, const AAVariant &v,
+                              bool remoteLogin, AutoAnswerMatch &out, AutoAnswerDiag *diag)
 {
     const int nrows = rows.size();
 
-    // record the first predicate that rejects this candidate,
-    // then return false unchanged. Behaviour is identical to a bare `return
-    // false;` — this only names the failure for the log. Revert: restore each
+    // Names the check that turned this candidate down, for the log and the tests.
     auto aaFail = [&](const char *why) -> bool {
         if (diag) {
             if (diag->failReason.isEmpty())
                 diag->failReason = QString::fromLatin1(why);
-            // every variant's own verdict, so a box rejected by
-            // different predicates across variants is fully described.
             diag->attempts.append(v.id + QLatin1Char(':') + QLatin1String(why));
         }
         return false;
     };
 
-    // (1) OPTIONAL box-top rule. Most families draw a full-width U+2500 rule
-    // above the question, but the genuine two-option "malformed command" / "command
-    // too long" box renders NO top rule at all (verified from the live grid). The
-    // rule is therefore NON-GATING — its absence must NOT reject the match. The
-    // remaining predicates below (the family question prefix, the U+276F pointer
-    // resting on option 1 whose label is the bare once-only "Yes", the exact
-    // ordered option set, the prohibited-token reject on option 1, and the
-    // per-family footer) already form a Claude-specific, misfire-safe signature;
-    // the rule was incidental. (The old aaFail("rule_above") gate — and the
-    // GLYPH_RULE / ruleGlyphCount helper it used — are intentionally gone; the
-    // captured contextRows still show any rule above the question for validation.)
-
-    // (2)(3)(4) The complete ordered option set below the question. A long
-    // dynamic label (path/cwd/commands) wraps onto CONTINUATION rows (one indent
-    // deeper, no number, no pointer); absorb each option's continuations into its
-    // label so the prohibited-token check covers the FULL label. (The per-box
-    // latch key / regionHash is built separately AFTER the walk — see below.)
-    int pointerCount = 0;
-    int row = qrow + 1;
-
-    // Locate the option block. It does NOT always begin on the row after the
-    // question: the dynamic-workflow box renders a quoted prompt, a "phases"
-    // list and a usage note in between, so anchoring at qrow+1 hit a BLANK row
-    // and rejected with option_rows before any other rule ran. Field-reported
-    // 2026-08-25.
-    //
-    // Scan down for option 1. Prefer the row that carries the POINTER, because
-    // the description contains its own decoy numbering -- "1. Refute /
-    // 2. Alternatives / 3. Synthesize" parses as a perfectly good option set but
-    // has no pointer on it. Taking the pointered row skips the decoy without
-    // needing to understand it.
-    //
-    // A pointerless "1." is remembered as a fallback so a box whose pointer
-    // genuinely rests on the wrong option still reports "pointer" (the precise
-    // reason) rather than a vague option_rows.
-    {
-        int firstNumbered = -1;
-        int probe = row;
-        for (int seen = 0; probe < nrows && seen < kMaxQuestionToOptionRows; ++probe, ++seen) {
-            const ParsedOption p0 = parseOption(normRow(rows.at(probe)));
-            if (!p0.ok || p0.num != 1) continue;
-            if (p0.pointer) break;                       // the live option block
-            if (firstNumbered < 0) firstNumbered = probe; // decoy or misplaced pointer
-        }
-        if (probe < nrows && parseOption(normRow(rows.at(probe))).pointer)
-            row = probe;
-        else if (firstNumbered >= 0)
-            row = firstNumbered;
-        else
-            return aaFail("option_rows");
+    // Option 1 is the first "1." row under the question, the one with the
+    // pointer preferred. It is not always the row after the question: the
+    // dynamic-workflow box sets a description in between, with a numbered list
+    // of its own ("1. Refute / 2. Alternatives") that carries no pointer. A
+    // pointerless "1." stands in when there is no other, so a box whose pointer
+    // rests on another option is turned down as "pointer".
+    int row = -1;
+    int firstNumbered = -1;
+    for (int probe = qrow + 1, seen = 0; probe < nrows && seen < kMaxQuestionToOptionRows; ++probe, ++seen) {
+        const ParsedOption p = parseOption(normRow(rows.at(probe)));
+        if (!p.ok || p.num != 1) continue;
+        if (p.pointer) { row = probe; break; }
+        if (firstNumbered < 0) firstNumbered = probe;
     }
-    // The first optionCount options must be there; any further ones ("4. ...", as
-    // Claude Code 2.1.28x adds) are read the same way. What is answered is option
-    // 1 alone, so their number does not matter: the pointer still has to be on
-    // option 1 and nowhere else.
-    for (int k = 1; ; ++k) {
-        if (k > v.optionCount) {
-            if (row >= nrows) break;
-            const ParsedOption next = parseOption(normRow(rows.at(row)));
-            if (!next.ok || next.num != k) break;
-        }
-        if (row >= nrows) return aaFail("option_rows");
-        const QString nr = normRow(rows.at(row));
-        ParsedOption po = parseOption(nr);
-        if (!po.ok || po.num != k) return aaFail("option_rows");
-        const int optCol = firstInkCol(rows.at(row));
-        if (po.pointer) ++pointerCount;
-        QString label = po.label;
-        if (k == 1) {
-            if (!po.pointer) return aaFail("pointer");   // (4) pointer on opt 1
-            // (5) Option 1 must be an affirmative: its label STARTS WITH "Yes".
-            // Was an exact match against v.opt1Label, which made every box whose
-            // option 1 carries a suffix unmatchable -- "Yes, run it" on the
-            // dynamic-workflow prompt being the case that surfaced it.
-            //
-            // Safe because of WHERE the pointer must be, not because of the text:
-            // rules (4) above and pointerCount below pin the selection to option
-            // 1, and Claude puts the one-off approval at option 1 and the
-            // persistent grant at option 2 (see the note above
-            // one-off approval at option 1 and the standing grant at option 2.
-            // We send "1", so we take the one-off.
-            //
-            // ACCEPTED TRADE-OFF, decided deliberately: this no longer rejects an
-            // option 1 that itself carries a standing grant. No such box exists
-            // today; if one ever ships ("1. Yes, and don't ask again"), auto-answer
-            // would take it, and this rule is where to add the guard back.
-            if (!po.label.startsWith(QLatin1String("Yes"))) return aaFail("opt1_label");
-        }
-        ++row;
-        // Absorb wrapped continuation rows belonging to option k. A blank row or
-        // the footer closes the option set; a numbered row is the next option; a
-        // continuation must be indented deeper than its option column; no option
-        // may spill past 4 continuation rows (runaway guard, fail closed).
-        int cont = 0;
-        while (row < nrows) {
-            const QString cr = normRow(rows.at(row));
-            if (cr.isEmpty()) break;
-            if (parseOption(cr).ok) break;
-            if (isFooterRow(cr)) break;
-            if (isMoreLinesRow(cr)) break;
-            if (firstInkCol(rows.at(row)) <= optCol) return aaFail("continuation_indent");
-            // Runaway guard only -- the REAL terminators are checked above (blank
-            // row, next numbered option, footer). The old cap of 4 was tuned
-            // against short commands and failed closed on Claude's option 2,
-            // "Yes, and don't ask again for: <command>", which embeds the FULL
-            // command: a long PowerShell one-liner wraps to 6+ rows and killed
-            // the whole match. Field-confirmed 2026-08-22 (auto-answer-diag.log:
-            // both variants failing "continuation" on a 6-row wrap).
-            if (++cont > kMaxContinuationRows) return aaFail("continuation_overflow");
-            label += QLatin1Char(' ');
-            label += cr;
-            ++row;
-        }
-        // (5b) REMOVED. This rejected option 1 when its label contained a
-        // persistent-grant token ("don't ask again", "for this session", ...).
-        // It contradicts rule (5)'s prefix test above and would have kept
-        // rejecting legitimate suffixed labels. Rationale for dropping it rather
-        // than narrowing it is recorded at rule (5).
-    }
-    if (pointerCount != 1) return aaFail("pointer");   // (4) exactly one pointer
+    if (row < 0) row = firstNumbered;
+    if (row < 0) return aaFail("option_rows");
+    const ParsedOption opt1 = parseOption(normRow(rows.at(row)));
+    if (!opt1.pointer) return aaFail("pointer");
+    if (opt1.label != v.opt1Label) return aaFail("opt1_label");
 
-    // A numbered row out of order right after the options (a "5." after "3.") is
-    // not this box any more: fail closed.
-    if (row < nrows && parseOption(normRow(rows.at(row))).ok) return aaFail("extra_options");
-
-    // (extra) The footer must have rendered within a couple rows of the last
-    // consumed row — proves the FULL box drew (defeats a mid-repaint partial
-    // set). WebFetch renders no footer, so requireFooter=false skips this.
-    int lastRow = row - 1;   // last option / continuation row
-    bool footer = false;
-    for (int r = row; r < nrows && r <= row + 2; ++r) {
-        if (isFooterRow(normRow(rows.at(r)))) { footer = true; lastRow = r; break; }
+    // Where the options end, for the latch key below and a remote login's
+    // checks: at a blank row, the key hints, the "more lines" row, or a row that
+    // starts no further right than the pointer does. Nothing is turned down here.
+    const int pointerCol = firstInkCol(rows.at(row));
+    int end = row + 1;
+    while (end < nrows) {
+        const QString nr = normRow(rows.at(end));
+        if (nr.isEmpty() || isFooterRow(nr) || isMoreLinesRow(nr)) break;
+        if (firstInkCol(rows.at(end)) <= pointerCol) break;
+        ++end;
     }
-    if (v.requireFooter && !footer) return aaFail("footer");
+    int lastRow = end - 1;
+    int footerRow = -1;
+    for (int r = end; r < nrows && r <= end + 2; ++r) {
+        if (isFooterRow(normRow(rows.at(r)))) { footerRow = r; lastRow = r; break; }
+    }
+    if (remoteLogin && v.requireFooter && footerRow < 0) return aaFail("footer");
 
     // Per-box latch key (regionHash). The driver's one-shot latch stays engaged
     // while m_aaLatchHash == regionHash, so this key MUST differ between two boxes
@@ -809,12 +708,12 @@ static bool matchVariantAtRow(const QVector<QString> &rows, int qrow,
     out.regionHash  = fnv1a(region);
     out.questionRow = qrow;
     out.lastRow     = lastRow;
-    out.footerRow   = footer ? lastRow : -1;
+    out.footerRow   = footerRow;
     return true;
 }
 
 AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
-                                       AutoAnswerDiag *diag)
+                                       AutoAnswerDiag *diag, bool remoteLogin)
 {
     AutoAnswerMatch out;
 
@@ -836,8 +735,7 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
     };
 
     // Bottom-up: lock onto the LOWEST (live) box if a stale one is also on the
-    // visible grid. The caller's bottom-anchor guard is the second line of
-    // defence against a scrolled-up box.
+    // visible grid.
     for (int qrow = rows.size() - 1; qrow >= 0; --qrow) {
         const QString nq = normRow(rows.at(qrow));
         for (const AAVariant &v : aaVariants()) {
@@ -852,7 +750,7 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
             // records its own failing predicate.
             if (diag && diag->candidateRow < 0) aaCapture(qrow, v);
 
-            if (matchVariantAtRow(rows, qrow, v, out, diag)) {
+            if (matchVariantAtRow(rows, qrow, v, remoteLogin, out, diag)) {
                 aaCapture(qrow, v);   // describe the box that actually matched
                 QString screen;
                 for (const QString &row : rows)
@@ -899,11 +797,12 @@ bool autoAnswerQuestionGone(const QVector<QString> &rows)
 // Claude Code's folder-trust question
 // ===========================================================================
 
-// Its words, as 2.1.318 draws them (captured from a PTY) and 2.1.332's
-// TrustDialog still has them. The rows from the question down to the options,
-// read as one line, must be these exactly: a box that also lists a hook, an MCP
-// server, a tool permission or anything else the folder sets up for itself is
-// the person's to read, and so is one reworded in a later release.
+// Its words, as 2.1.318 and 2.1.348 draw them (captured from a PTY), the later
+// with a sentence on what files can do and the guide's address. The rows from
+// the question down to the options, read as one line, must be these exactly: a
+// box that also lists a hook, an MCP server, a tool permission or anything else
+// the folder sets up for itself is the person's to read, and so is one reworded
+// in a later release.
 static const char kTrustTitle[]     = "Accessing workspace:";
 static const char kTrustQuestion[]  = "Quick safety check:";
 static const char kTrustText[]      =
@@ -911,7 +810,9 @@ static const char kTrustText[]      =
     "well-known open source project, or work from your team). If not, take a moment to review what's "
     "in this folder first. Claude Code'll be able to read, edit, and execute files here.";
 static const char kTrustHomeText[]  = " This is your home folder, so Yes lasts for this session only.";
+static const char kTrustFilesText[] = " Files here can run code and change settings without asking.";
 static const char kTrustGuideText[] = " Security guide";
+static const char kTrustGuideUrl[]  = ": https://code.claude.com/docs/en/security";
 static const char kTrustNo[]        = "No, exit";
 static const char kTrustYes[]       = "Yes, I trust this folder";
 
@@ -921,6 +822,23 @@ static constexpr int kTrustTitleRows = 12;
 // How far under "No, exit" the key hints may be: past "Yes, I trust this
 // folder" and at most two blank rows.
 static constexpr int kTrustOptionToFooterRows = 4;
+
+// Whether `text`, the box's words from its question to its options, is one this
+// answers: the question, the home folder's sentence or not, and the guide, with
+// or without what 2.1.348 has beside it. Compared without blanks: a row can end
+// inside the guide's address.
+static bool trustTextKnown(const QString &text)
+{
+    const auto inkOf = [](QString s) { return s.remove(QLatin1Char(' ')); };
+    const QString ink = inkOf(text);
+    for (const char *home : {"", kTrustHomeText})
+        for (const char *files : {"", kTrustFilesText})
+            for (const char *url : {"", kTrustGuideUrl})
+                if (ink == inkOf(QLatin1String(kTrustText) + QLatin1String(home) + QLatin1String(files)
+                                 + QLatin1String(kTrustGuideText) + QLatin1String(url)))
+                    return true;
+    return false;
+}
 
 // The label of a normalized option row, without its pointer, and whether it had one.
 static QString trustOptionLabel(const QString &norm, bool &pointed)
@@ -983,10 +901,7 @@ ClaudeTrustMatch detectClaudeTrustPrompt(const QVector<QString> &rows)
     }
     if (optRow < 0)
         return fail("option_rows");
-    const QString plain = QLatin1String(kTrustText) + QLatin1String(kTrustGuideText);
-    const QString home = QLatin1String(kTrustText) + QLatin1String(kTrustHomeText)
-                         + QLatin1String(kTrustGuideText);
-    if (text != plain && text != home)
+    if (!trustTextKnown(text))
         return fail("text");
 
     // "No, exit" then "Yes, I trust this folder", unnumbered, in one column, the

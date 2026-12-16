@@ -123,7 +123,7 @@ void Emulation::setSkipRepaintedHistory(bool on)
 {
     if (!_screen[0] || _screen[0]->skipRepaintedHistory() == on)
         return;
-    _screen[0]->setSkipRepaintedHistory(on);  // off: commits what was held
+    _screen[0]->setSkipRepaintedHistory(on);  // off: decides about what was held
     if (!on) {
         _heldHistoryTimer.stop();
         notifyHistoryChangesIfAny();
@@ -158,7 +158,8 @@ void Emulation::heldHistoryTimeout()
         return;
     // Lines went into history or were left out since the timer started, and
     // the oldest held line now came later: give it its own interval. Each
-    // line is held for at most two intervals.
+    // line is held for at most two intervals; those of a print that may repeat
+    // older text, until it is over (see HistoryReprint in Screen.cpp).
     if (_screen[0]->heldHistoryGeneration() != _heldHistoryGeneration) {
         _heldHistoryGeneration = _screen[0]->heldHistoryGeneration();
         _heldHistoryTimer.start(kHeldHistoryMs);

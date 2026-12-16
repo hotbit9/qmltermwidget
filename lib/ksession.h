@@ -327,13 +327,15 @@ public:
 
     /**
      * Enables/disables APP-SIDE auto-answer for this session (Phase 2). Set from
-     * QML alongside sendAutoAnswerPolicy(). When enabled, a debounced scan of the
+     * QML alongside sendAutoAnswerPolicy(). When enabled, a scan of the
      * emulator's rendered VISIBLE grid recognizes a live Claude permission box
-     * and, on the bare once-only "Yes" (pointer on option 1, no persistent-grant
+     * and, on its once-only yes (pointer on option 1, no persistent-grant
      * token), INJECTS the answer "1" down THIS session's own PTY via the same
-     * input path a user keystroke takes — exactly once per box (fnv1a latch,
-     * re-armed when the box leaves the screen). The structural match is the sole
-     * gate — this path never consults the daemon's is_claude signal. Disabling
+     * input path a user keystroke takes — once per box (fnv1a latch, re-armed
+     * when the box leaves the screen), and again on each recheck that finds it
+     * still waiting (aaRecheckSoon). The other AIs' prompts are answered with
+     * Enter. Gated on the tab's foreground program (an AI, or a remote login)
+     * and on the phrases the person has on; see runAutoAnswerScan. Disabling
      * immediately stops any further injection (disconnects the trigger, clears
      * the latch). Independent of the daemon push above (works on the local
      * emulator even before the session is bound to a daemon uuid). Every
@@ -692,10 +694,9 @@ private:
     /// re-seeded back to the defaults.
     QSet<QString> m_autoAnswerEnabledPhrases;
 
-    /// Dedupe + rate-limit state for the decline log. The scan runs on every
-    /// 400 ms output debounce, so a box that sits declined would otherwise write
-    /// a record ~2.5x/second; only a CHANGE of reason/box is written, and never
-    /// more than one line per AA_DECLINE_MIN_GAP_MS.
+    /// Dedupe state for the decline log: the key last declined, and when. The
+    /// scan runs on every screen update of the emulator, so a box that sits
+    /// declined would otherwise write a record for each (AA_DECLINE_MIN_GAP_MS).
     QString m_aaLastDeclineKey;
     qint64  m_aaLastDeclineMs = 0;
     /// Append one deduped DECLINE record to the auto-answer audit log.
@@ -703,7 +704,7 @@ private:
     bool m_autoAnswerPhrasesSeeded = false;
 
     QTimer *m_autoAnswerDebounce = nullptr;
-    QMetaObject::Connection m_autoAnswerConn;   // emulation outputChanged -> debounce
+    QMetaObject::Connection m_autoAnswerConn;   // emulation outputChanged -> scan
     quint32 m_aaLatchHash = 0;                  // per-box one-shot latch key (gates injection)
     bool m_aaLatchActive = false;
     /// Whether the latch above was set by a "1" for Claude Code running in this
@@ -722,14 +723,27 @@ private:
     /// How many times a scan has looked again because the foreground program
     /// was not yet known to be an AI; see runAutoAnswerScan. Reset by output.
     int m_aaFgRetries = 0;
+    /// An answer sent as a prompt is drawn can be lost, and the prompt then
+    /// waits on a quiet screen with no output to start a scan: after every
+    /// answer a scan is started again, and one finding the prompt answered
+    /// still waiting on screen, the same, answers it again
+    /// (Konsole::kAutoAnswerRecheckFirstMs). The timer that starts it, set while
+    /// that scan runs, and how many answers have gone for the prompt latched.
+    QTimer *m_aaRecheckTimer = nullptr;
+    bool m_aaRecheckDue = false;
+    int m_aaSent = 0;
+    /// Starts that scan Konsole::autoAnswerRecheckDelayMs(m_aaSent) from now.
+    void aaRecheckSoon();
 
     /// The Trigger Phrases path for the AI programs other than Claude Code:
     /// the question on screen is found as the daemon finds one, and an armed
-    /// phrase of `phrases` in it, with the pointer on option 1, is answered
-    /// with Enter -- once per prompt. `aiName` goes in the log lines: the
-    /// program's name, or "remote" in a remote login, where `phrases` are those
-    /// of every AI but Claude Code; there (`remote`) the prompt must also be
-    /// where the cursor is (autoAnswerCursorAtPrompt).
+    /// phrase of `phrases` in it, with the pointer on option 1 reading the
+    /// phrase's own answer, is answered with Enter -- once, and again on each
+    /// recheck that finds it still there (Konsole::kAutoAnswerPromptTries).
+    /// `aiName` goes in the log lines: the program's name, or "remote" in a
+    /// remote login, where `phrases` are those of every AI but Claude Code;
+    /// there (`remote`) the prompt must also be where the cursor is
+    /// (autoAnswerCursorAtPrompt).
     void runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> &phrases,
                                  const QString &aiName, bool remote);
     // The visible rows as a tool reading the tab gets them, joined by newlines;

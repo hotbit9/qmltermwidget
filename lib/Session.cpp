@@ -670,6 +670,16 @@ void Session::run()
         if (seedLines > 0 && seedColumns > 0) {
             _shellProcess->setWindowSize(seedLines, seedColumns);
             seededSize = true;
+            // The emulator, 40x80 until now, too, before the program starts:
+            // what it prints first can come before start() returns, and zsh
+            // pads its first line to the PTY's width. On 80 columns that
+            // wrapped, and the prompt after it went to column 80 of the first
+            // line once the emulator was widened.
+            const bool rowsChange = _emulation->imageSize().height() != seedLines;
+            const QList<bool> wasAtEnd = captureViewsAtEndOfOutput();
+            _emulation->setImageSize(seedLines, seedColumns);
+            if (rowsChange)
+                snapTrackingViewsToBottomByFlags(wasAtEnd);
         }
     }
 
@@ -715,8 +725,7 @@ void Session::run()
     }
 
     _shellProcess->setWriteable(false);  // We are reachable via kwrited.
-    // The emulator still has its 40x80 start size: bring it to the seeded
-    // one, which the view may have reported before it was connected here.
+    // The view may have changed size during start(), which runs an event loop.
     if (seededSize)
         _resizeTimer->start();
     emit started();

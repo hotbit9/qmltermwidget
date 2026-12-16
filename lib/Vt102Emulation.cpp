@@ -782,8 +782,15 @@ void Vt102Emulation::processToken(int token, wchar_t p, int q)
     case TY_CSI_PR('s', 1003) :         saveMode      (MODE_Mouse1003); break; //XTERM
     case TY_CSI_PR('r', 1003) :      restoreMode      (MODE_Mouse1003); break; //XTERM
 
-    case TY_CSI_PR('h',  1004) : _reportFocusEvents = true; break;
-    case TY_CSI_PR('l',  1004) : _reportFocusEvents = false; break;
+    // Full-window tools turn this on as they start and off as they end.
+    case TY_CSI_PR('h',  1004) :
+        _reportFocusEvents = true;
+        _currentScreen->programStarted();
+        break;
+    case TY_CSI_PR('l',  1004) :
+        _reportFocusEvents = false;
+        _currentScreen->programEnded();
+        break;
 
     case TY_CSI_PR('h', 1005) :          setMode      (MODE_Mouse1005); break; //XTERM
     case TY_CSI_PR('l', 1005) :        resetMode      (MODE_Mouse1005); break; //XTERM
