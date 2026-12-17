@@ -388,8 +388,9 @@ void Session::_connectPtySignals()
         connect(ppty, &PersistentPty::replayBegan, this, [this]() {
             if (!_emulation)
                 return;
-            const bool suppress = _emulation->primaryHistoryLineCount() > 0;
-            if (suppress)
+            // Blank lines are no content: a split's pane gets some as it is
+            // laid out, and its whole history would be left out for them.
+            if (!_emulation->dropBlankPrimaryHistory())
                 _emulation->setSuppressPrimaryHistoryGrowth(true);
         });
         connect(ppty, &PersistentPty::replayEnded, this, [this]() {

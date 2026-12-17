@@ -153,6 +153,14 @@ private:
   void initTokenizer();
   int prevCC;
 
+  // The text of an OSC 8, "parameters;address": longer than any other token,
+  // so it is collected here and not in tokenBuffer.
+  #define MAX_LINK_ADDRESS 2083 // the customary limit of other terminals
+  #define MAX_LINK_TEXT (256 + MAX_LINK_ADDRESS)
+  QString _linkText;
+  void receiveLinkChar(wchar_t cc);
+  void processLink();
+
   // Set of flags for each of the ASCII characters which indicates
   // what category they fall into (printable character, control, digit etc.)
   // for the purposes of decoding terminal output

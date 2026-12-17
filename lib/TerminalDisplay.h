@@ -992,12 +992,21 @@ private:
     void emitCurrentSizeIfActive();
     void scheduleVisibleRepaint();
 
-    // Reconstructs a URL that was soft-wrapped across multiple terminal lines
-    // (e.g., by programs like Claude CLI that insert real newlines).
-    // Returns the stitched URL if multi-line fragments are found, or the
-    // original hotspot text if it's a single-line URL.
-    QString reconstructMultiLineUrl(Filter::HotSpot* spot) const;
-    QString reconstructUrlFromContinuation(int charLine, int charColumn) const;
+    // The text of a row from its first character that is no space
+    QString rowText(int line, int &startCol) const;
+    // A web link that takes several rows, or one the program marked (OSC 8)
+    struct BrokenLink {
+        QString url;                    // the whole link; empty for none
+        int firstLine = 0;              // the first of its rows on the screen
+        QVector<QPair<int, int>> spans; // the columns [start, end) it covers on each, from firstLine on
+        QMap<int, QVector<QPair<int, int>>> runs; // by row, of one the program marked: it may take several parts of it
+    };
+    BrokenLink linkAt(int x, int y) const;
+    BrokenLink markedLinkAt(int x, int y) const;
+    BrokenLink brokenLinkAt(int charLine, int charColumn) const;
+    QVector<QPair<int, int>> markedRuns(int line, quint16 number) const;
+    QString markedText(int line, quint16 number) const;
+    bool activateBrokenUrl(QString url, const QString& action);
 
     // -- Drawing helpers --
 
@@ -1354,6 +1363,9 @@ private:
     // its text, not the indent before it or the blank row end after it.
     QVector<QPair<int, int>> _hoverLineSpans;
     void hoverColumnsOnLine(int line, int &startCol, int &endCol) const;
+    // The same by line for a link the program marked, which may take several parts of one
+    QMap<int, QVector<QPair<int, int>>> _hoverLineRuns;
+    QVector<QPair<int, int>> hoverRunsOnLine(int line) const;
     FilePathFilter::RowEndCache _rowEndCache;
     bool findFilePathAt(int x, int y, bool acrossWords, FilePathFilter::LinePath &match,
                         int &startLine, int &startCol, int &endLine, int &endCol,

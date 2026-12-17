@@ -307,20 +307,15 @@ public:
    */
   void flushHeldHistory();
 
-  /**
-   * Returns the number of HistoryScroll lines currently held by the
-   * **primary** screen (_screen[0]). Cheap, side-effect-free read used
-   * by Session::initSession's replayBegan handler to decide whether
-   * MSG_REPLAY_DATA bytes should grow primary HistoryScroll.
-   *
-   * - 0  => no .enc cells were restored; replay must populate
-   *         HistoryScroll normally (do NOT suppress).
-   * - >0 => HistoryScroll already carries content (restored from .enc
-   *         via Session::feedRenderedScrollback, or live use), so
-   *         replay bytes are gap content — suppress to avoid double-
-   *         depositing on top of clean cells.
-   */
+  /** Returns the number of lines in the primary screen's history. */
   int primaryHistoryLineCount() const;
+
+  /**
+   * Empties the primary screen's history when every line of it is blank, and
+   * returns whether the history is empty now. A pane still without output gets
+   * such lines as it is laid out, when it is very small or narrow for a moment.
+   */
+  bool dropBlankPrimaryHistory();
 
   /**
    * The **primary** screen (_screen[0]) -- the one that owns the session's

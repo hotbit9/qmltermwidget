@@ -63,6 +63,7 @@ Emulation::Emulation() :
   _screen[0] = new Screen(40,80);
   _screen[1] = new Screen(40,80);
   _screen[1]->setAlternateScreen(true);
+  _screen[1]->shareLinks(*_screen[0]);
   _currentScreen = _screen[0];
 
   QObject::connect(&_bulkTimer1, &QTimer::timeout, this, &Konsole::Emulation::showBulk);
@@ -170,12 +171,24 @@ void Emulation::heldHistoryTimeout()
 
 int Emulation::primaryHistoryLineCount() const
 {
-    // Cheap, side-effect-free read of the primary screen's HistoryScroll
-    // line count. Used by Session to gate setSuppressPrimaryHistoryGrowth
-    // at MSG_ATTACH_OK time: only suppress when restored .enc cells (or
-    // prior live history) are already populated, so MSG_REPLAY_DATA bytes
-    // (gap content) don't pile up on top of clean cells.
     return _screen[0] ? _screen[0]->getHistLines() : 0;
+}
+
+bool Emulation::dropBlankPrimaryHistory()
+{
+    const int lines = primaryHistoryLineCount();
+    if (lines == 0)
+        return true;
+    QVector<Character> cells(_screen[0]->getColumns());
+    for (int line = 0; line < lines; ++line) {
+        _screen[0]->getLineStart(cells.data(), int(cells.size()), line);
+        for (const Character& cell : std::as_const(cells)) {
+            if (cell.character != L' ' && cell.character != 0)
+                return false;
+        }
+    }
+    clearHistory();
+    return true;
 }
 
 Screen* Emulation::primaryScreen() const
@@ -276,6 +289,9 @@ void Emulation::setScreen(int n)
   _currentScreen = _screen[n & 1];
   if (_currentScreen != old)
   {
+     // a link is not left open on a screen that is not shown
+     old->setCurrentLink();
+
      // tell all windows onto this emulation to switch to the newly active screen
      for(ScreenWindow* window : std::as_const(_windows))
          window->setScreen(_currentScreen);

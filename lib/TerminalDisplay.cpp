@@ -2021,18 +2021,19 @@ void TerminalDisplay::paintFilters(QPainter& painter)
     if (_modifierHighlight && !_mouseOverHotspotArea.isEmpty()) {
         QFontMetrics metrics(font());
         for (int line = _hoverStartLine; line <= _hoverEndLine; line++) {
-            int startCol, endCol;
-            hoverColumnsOnLine(line, startCol, endCol);
-            if (endCol <= startCol)
-                continue;
-            QRect r;
-            r.setCoords(startCol*_fontWidth + 1 + leftMargin,
-                        line*_fontHeight + 1 + _topBaseMargin,
-                        endCol*_fontWidth - 1 + leftMargin,
-                        (line+1)*_fontHeight - 1 + _topBaseMargin);
-            int baseline = r.bottom() - metrics.descent();
-            int underlinePos = baseline + metrics.underlinePos();
-            painter.drawLine(r.left(), underlinePos, r.right(), underlinePos);
+            const auto runs = hoverRunsOnLine(line);
+            for (const auto &[startCol, endCol] : runs) {
+                if (endCol <= startCol)
+                    continue;
+                QRect r;
+                r.setCoords(startCol*_fontWidth + 1 + leftMargin,
+                            line*_fontHeight + 1 + _topBaseMargin,
+                            endCol*_fontWidth - 1 + leftMargin,
+                            (line+1)*_fontHeight - 1 + _topBaseMargin);
+                int baseline = r.bottom() - metrics.descent();
+                int underlinePos = baseline + metrics.underlinePos();
+                painter.drawLine(r.left(), underlinePos, r.right(), underlinePos);
+            }
         }
     }
 }
@@ -2699,6 +2700,9 @@ int TerminalDisplay::hotSpotTypeAt(int x, int y)
     flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
+    const BrokenLink broken = linkAt(x, y);
+    if (!broken.url.isEmpty())
+        return static_cast<int>(Filter::HotSpot::Link);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     return spot ? static_cast<int>(spot->type()) : 0;
 }
@@ -2715,51 +2719,37 @@ void TerminalDisplay::openLink(const QUrl &url)
         QDesktopServices::openUrl(url);
 }
 
+// Copies or opens @p url, a link over several rows or one the program marked,
+// which is no hotspot's own text. False for an action that is neither.
+bool TerminalDisplay::activateBrokenUrl(QString url, const QString& action)
+{
+    if (action == QLatin1String("copy-action")) {
+        QApplication::clipboard()->setText(url);
+        return true;
+    }
+    if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
+        if (!url.contains(QLatin1String("://")))
+            url.prepend(QLatin1String("http://"));
+        openLink(QUrl(url));
+        return true;
+    }
+    return false;
+}
+
 bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
 {
     flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
+    const BrokenLink broken = linkAt(x, y);
+    if (!broken.url.isEmpty())
+        return activateBrokenUrl(broken.url, action);
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot) {
-        // For URL hotspots, try to reconstruct multi-line URLs before activating
-        if (spot->type() == Filter::HotSpot::Link) {
-            QString fullUrl = reconstructMultiLineUrl(spot);
-            if (!fullUrl.isEmpty()) {
-                auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
-                if (reSpot && !reSpot->capturedTexts().isEmpty() && fullUrl != reSpot->capturedTexts().first()) {
-                    // The URL spans multiple lines — handle directly
-                    if (action == QLatin1String("copy-action")) {
-                        QApplication::clipboard()->setText(fullUrl);
-                        return true;
-                    }
-                    if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
-                        if (!fullUrl.contains(QLatin1String("://")))
-                            fullUrl.prepend(QLatin1String("http://"));
-                        openLink(QUrl(fullUrl));
-                        return true;
-                    }
-                }
-            }
-        }
         spot->activate(action);
         return true;
     }
 
-    // No hotspot at click position — try URL continuation reconstruction
-    QString contUrl = reconstructUrlFromContinuation(charLine, charColumn);
-    if (!contUrl.isEmpty()) {
-        if (action == QLatin1String("copy-action")) {
-            QApplication::clipboard()->setText(contUrl);
-            return true;
-        }
-        if (action.isEmpty() || action == QLatin1String("open-action") || action == QLatin1String("click-action")) {
-            if (!contUrl.contains(QLatin1String("://")))
-                contUrl.prepend(QLatin1String("http://"));
-            openLink(QUrl(contUrl));
-            return true;
-        }
-    }
     return false;
 }
 
@@ -2821,123 +2811,238 @@ static bool isUrlContinuation(const QString& line)
            first == QLatin1Char('%') || first == QLatin1Char('.') ||
            first == QLatin1Char('-') || first == QLatin1Char('~') ||
            first == QLatin1Char('=') || first == QLatin1Char('+') ||
+           first == QLatin1Char('_') || first == QLatin1Char(':') ||
+           first == QLatin1Char('@') || first == QLatin1Char(';') ||
            first.isLetterOrNumber();
 }
 
-// Reconstruct a URL that a program soft-wrapped across multiple terminal lines
-// by inserting real newline characters (LINE_WRAPPED is NOT set).
-// Reads raw screen content from adjacent lines instead of relying on hotspots,
-// since the URL regex only matches lines starting with a protocol/www prefix.
-QString TerminalDisplay::reconstructMultiLineUrl(Filter::HotSpot* spot) const
+// The text of row @p line from its first character that is no space, whose
+// column goes to @p startCol. Rows are numbered from the top of the window; one
+// above it (a negative number) or below it is read from the history or the
+// screen. Empty for a blank row, and past either end.
+QString TerminalDisplay::rowText(int line, int &startCol) const
 {
-    auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
-    if (!reSpot || reSpot->capturedTexts().isEmpty())
+    startCol = -1;
+    if (!_screenWindow || !_screenWindow->screen() || !_image || _columns <= 0)
         return QString();
-
-    QString text = UrlFilter::trimUrlBoundary(reSpot->capturedTexts().first());
-
-    // Only attempt multi-line reconstruction for URL hotspots
-    if (!text.startsWith(QLatin1String("http://")) &&
-        !text.startsWith(QLatin1String("https://")) &&
-        !text.startsWith(QLatin1String("www.")))
-        return text;
-
-    if (!_screenWindow || !_image)
-        return text;
-
-    int spotLine = spot->startLine();
-    int spotCol  = spot->startColumn();
-    int totalLines = _screenWindow->windowLines();
-
-    // The URL hotspot text may not extend to the end of the line
-    // (the regex trims trailing punctuation). Use the raw screen text
-    // for the first line too, but only if it's wider.
-    QString firstLineRaw = readLineText(_image, _columns, spotLine, spotCol);
-
-    // Start with the hotspot text (it's regex-validated)
-    QString result = text;
-
-    // If the raw line has more non-space characters beyond the hotspot end,
-    // and they look like URL characters, include them
-    const QString firstLineCandidate = UrlFilter::trimUrlBoundary(firstLineRaw);
-    if (firstLineCandidate.length() > text.length()) {
-        QString extra = firstLineCandidate.mid(text.length());
-        if (!extra.contains(QLatin1Char(' '))) {
-            result = firstLineCandidate;
-        }
+    QVector<Character> cells;
+    const Character* row = nullptr;
+    if (line >= 0 && line < qMin(_lines, _screenWindow->windowLines())) {
+        row = _image + line * _columns;
+    } else {
+        const int at = _screenWindow->currentLine() + line;
+        if (at < 0 || at >= _screenWindow->lineCount())
+            return QString();
+        cells.resize(_columns);
+        _screenWindow->screen()->getLineStart(cells.data(), _columns, at);
+        row = cells.constData();
     }
-
-    // Scan forward: read raw screen content from subsequent lines.
-    // Continuation lines may start at a different column than the URL head
-    // (e.g., column 0 when a program like Claude CLI wraps a long URL).
-    for (int line = spotLine + 1; line < totalLines; ++line) {
-        const Character* lineChars = _image + line * _columns;
-        // Find the first non-space character on this line
-        int lineStartCol = -1;
-        for (int col = 0; col < _columns; ++col) {
-            wchar_t wc = lineChars[col].character;
-            if (wc != L' ' && wc != 0) {
-                lineStartCol = col;
-                break;
-            }
-        }
-        if (lineStartCol < 0)
-            break;
-        QString lineText = readLineText(_image, _columns, line, lineStartCol);
-        if (!isUrlContinuation(lineText))
-            break;
-        // If this line also starts a new URL, stop
-        if (lineText.startsWith(QLatin1String("http://")) ||
-            lineText.startsWith(QLatin1String("https://")) ||
-            lineText.startsWith(QLatin1String("www.")))
-            break;
-        result += lineText;
-    }
-
-    return UrlFilter::trimUrlBoundary(result);
-}
-
-// Scan backward from a line that has no hotspot, looking for a URL hotspot
-// on a previous line at the same column alignment. If found, reconstruct
-// the full multi-line URL including the current line's raw text.
-QString TerminalDisplay::reconstructUrlFromContinuation(int charLine, int charColumn) const
-{
-    if (!_screenWindow || !_image)
-        return QString();
-
-    // Read the text on the clicked line to figure out the start column
-    // Find the first non-space character on this line
-    const Character* lineChars = _image + charLine * _columns;
-    int startCol = -1;
     for (int col = 0; col < _columns; ++col) {
-        wchar_t wc = lineChars[col].character;
+        const wchar_t wc = row[col].character;
         if (wc != L' ' && wc != 0) {
             startCol = col;
-            break;
+            return readLineText(row, _columns, 0, col);
         }
     }
-    if (startCol < 0)
-        return QString();
-
-    // Check that the clicked column is within the text on this line
-    QString thisLineText = readLineText(_image, _columns, charLine, startCol);
-    if (thisLineText.isEmpty() || !isUrlContinuation(thisLineText))
-        return QString();
-
-    // Scan backward to find a URL hotspot
-    for (int line = charLine - 1; line >= 0; --line) {
-        Filter::HotSpot* spot = _filterChain->hotSpotAt(line, startCol);
-        if (spot && spot->startLine() == line && spot->type() == Filter::HotSpot::Link) {
-            // Found the URL head — reconstruct from there
-            return reconstructMultiLineUrl(spot);
-        }
-        // Check if the raw text on this line looks like a continuation
-        QString prevText = readLineText(_image, _columns, line, startCol);
-        if (prevText.isEmpty() || !isUrlContinuation(prevText))
-            break;
-    }
-
     return QString();
+}
+
+// The runs of columns [first, second) of link @p number (Character::link) on a
+// row of the screen; none on a row that is not there.
+QVector<QPair<int, int>> TerminalDisplay::markedRuns(int line, quint16 number) const
+{
+    QVector<QPair<int, int>> runs;
+    if (!_image || line < 0 || line >= _usedLines)
+        return runs;
+    for (int col = 0; col < _usedColumns; ++col) {
+        if (_image[loc(col, line)].link != number)
+            continue;
+        if (runs.isEmpty() || runs.last().second != col)
+            runs.append({col, col});
+        runs.last().second = col + 1;
+    }
+    return runs;
+}
+
+// What one reads of link @p number on a row: the words it has a part of, whole,
+// as the rest of a word may be text of another link, or of none.
+QString TerminalDisplay::markedText(int line, quint16 number) const
+{
+    QString text;
+    int read = 0;
+    const auto runs = markedRuns(line, number);
+    for (auto [start, end] : runs) {
+        while (start > read && !_image[loc(start - 1, line)].isSpace())
+            --start;
+        while (end < _usedColumns && !_image[loc(end, line)].isSpace())
+            ++end;
+        if (start > read)
+            text += QLatin1Char(' ');
+        for (int col = qMax(start, read); col < end; ++col) {
+            const Character& ch = _image[loc(col, line)];
+            if (ch.character == 0)
+                continue;   // the second half of a wide one
+            const bool single = !(ch.rendition & RE_EXTENDED_CHAR) && ch.character < 0x10000;
+            text += single ? QChar(char16_t(ch.character)) : QChar(QChar::ReplacementCharacter);
+        }
+        read = qMax(read, end);
+    }
+    return text.trimmed();
+}
+
+// Whether the web addresses in @p text are of @p host: 1 when all are, -1 when
+// one is not, 0 when there are none. One after a '=' does not count: it is a
+// piece of a longer address, of which this may be a row in the middle.
+static int showsHost(const QString& text, const QString& host)
+{
+    static const QRegularExpression address(QStringLiteral("=?(?:https?://|www\\.)[^\\s<>'\"]*"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    int shows = 0;
+    for (auto match = address.globalMatch(text); match.hasNext();) {
+        QString url = match.next().captured();
+        if (url.startsWith(QLatin1Char('=')))
+            continue;
+        if (!url.contains(QLatin1String("://")))
+            url.prepend(QLatin1String("http://"));
+        if (QUrl(UrlFilter::trimUrlBoundary(url)).host() != host)
+            return -1;
+        shows = 1;
+    }
+    return shows;
+}
+
+// The link the program marked at a pixel position (OSC 8), with the rows of the
+// screen from the first to the last that show a part of it.
+//
+// Its address is the program's word alone, and shows nowhere. Where the text
+// reads as an address of another host, the mark does not count and the text is
+// handled as if it had none: one opens, or copies, the address one reads.
+TerminalDisplay::BrokenLink TerminalDisplay::markedLinkAt(int x, int y) const
+{
+    if (!_image || !_screenWindow || !_screenWindow->screen())
+        return {};
+    // The cell the pointer is on: getCharacterPosition() gives the nearest edge
+    // between two, so the next cell from the middle of one on.
+    int line, column;
+    getCharacterPosition(QPointF(x - _fontWidth / 2, y), line, column);
+    if (line < 0 || column >= _usedColumns)
+        return {};
+    const quint16 number = _image[loc(column, line)].link;
+    BrokenLink link;
+    link.url = _screenWindow->screen()->linkUrl(number);
+    if (link.url.isEmpty())
+        return {};
+
+    // The text is read a row at a time, with those right above and below. A row
+    // can begin with an address that is a piece of the link's own, broken there:
+    // it is when the rows read as one have the link's address from its start.
+    const QString host = QUrl(link.url).host();
+    QString text;
+    bool misleads = false;
+    int row = line;
+    while (!markedRuns(row - 1, number).isEmpty())
+        --row;
+    for (; !markedRuns(row, number).isEmpty(); ++row) {
+        const QString part = markedText(row, number);
+        misleads = misleads || showsHost(part, host) < 0;
+        text += part;
+    }
+    if (misleads && showsHost(text, host) <= 0)
+        return {};
+
+    for (row = 0; row < _usedLines; ++row) {
+        const auto runs = markedRuns(row, number);
+        if (runs.isEmpty())
+            continue;
+        if (link.spans.isEmpty())
+            link.firstLine = row;
+        link.spans.resize(row - link.firstLine + 1);    // none on the rows in between
+        link.spans.last() = {runs.first().first, runs.last().second};
+        link.runs.insert(row, runs);
+    }
+    return link;
+}
+
+// The link at a pixel position that the filter does not find, or not whole: one
+// the program marked comes before one read from its rows.
+TerminalDisplay::BrokenLink TerminalDisplay::linkAt(int x, int y) const
+{
+    const BrokenLink marked = markedLinkAt(x, y);
+    if (!marked.url.isEmpty())
+        return marked;
+    int charLine, charColumn;
+    getCharacterPosition(QPointF(x, y), charLine, charColumn);
+    return brokenLinkAt(charLine, charColumn);
+}
+
+// Where the web link that ends the row @p text starts in it, -1 for none: in its
+// last word, after an opening bracket or quote if it has one.
+static int urlStartInRow(const QString& text)
+{
+    int at = text.lastIndexOf(QLatin1Char(' ')) + 1;
+    while (at < text.length() && QStringLiteral("([{<\"'`").contains(text.at(at)))
+        ++at;
+    const QStringView word = QStringView(text).mid(at);
+    return word.startsWith(QLatin1String("http://")) || word.startsWith(QLatin1String("https://")) ||
+           word.startsWith(QLatin1String("www.")) ? at : -1;
+}
+
+// The web link at a position when it takes several rows. A program that breaks
+// its text itself, as Claude Code does, ends each row with a newline, so the
+// rows are not marked LINE_WRAPPED and the filter finds the first one alone; a
+// row too wide for the pane is wrapped by the terminal besides, to the left
+// edge. So the rows are read as text: up from the position to the one the link
+// starts on, and from there down, above and below the window too, where the
+// filter sees nothing. A URL may hold another ("...&continue=https://..."),
+// which the filter finds as a link of its own: the one it is part of is meant.
+TerminalDisplay::BrokenLink TerminalDisplay::brokenLinkAt(int charLine, int charColumn) const
+{
+    // More rows than a link takes: the most a move of the pointer reads
+    static const int MaxRows = 64;
+
+    int col;
+    QString text = rowText(charLine, col);
+    if (charColumn < col || charColumn >= col + text.length())
+        return {};
+
+    // The row the link starts on. A row it carries on at lines up with the link
+    // or is indented more, but for one the terminal wrapped itself.
+    int head = charLine, at = urlStartInRow(text), startCol = col;
+    if (at >= 0 && charColumn < col + at)
+        return {};
+    while (at < 0) {
+        if (!isUrlContinuation(text) || charLine - --head > MaxRows)
+            return {};
+        text = rowText(head, col);
+        at = urlStartInRow(text);
+        const bool fillsRow = col + text.length() >= _columns;
+        if (at >= 0 && !fillsRow && col + at > startCol)
+            return {};
+        if (fillsRow)
+            startCol = col;
+    }
+
+    BrokenLink link;
+    const auto addRow = [&](int line, const QString& part, int partCol) {
+        link.url += part;
+        if (line >= 0 && line < _screenWindow->windowLines()) {
+            if (link.spans.isEmpty())
+                link.firstLine = line;
+            link.spans.append({partCol, partCol + int(part.length())});
+        }
+    };
+    addRow(head, text.mid(at), col + at);
+    int rows = 1;
+    for (; rows <= 2 * MaxRows; ++rows) {
+        text = rowText(head + rows, col);
+        if (!isUrlContinuation(text) || urlStartInRow(text) >= 0)
+            break;
+        addRow(head + rows, text, col);
+    }
+    if (rows == 1)
+        return {};  // on one row, or followed by other text: the filter's own
+    link.url = UrlFilter::trimUrlBoundary(link.url);
+    return link;
 }
 
 QString TerminalDisplay::hotSpotTextAt(int x, int y)
@@ -2945,22 +3050,18 @@ QString TerminalDisplay::hotSpotTextAt(int x, int y)
     flushPendingFilters(); // consumer: ensure hotspots are fresh
     int charLine, charColumn;
     getCharacterPosition(QPointF(x, y), charLine, charColumn);
+    const BrokenLink broken = linkAt(x, y);
+    if (!broken.url.isEmpty())
+        return broken.url;
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot) {
-        if (spot->type() == Filter::HotSpot::Link) {
-            QString url = reconstructMultiLineUrl(spot);
-            if (!url.isEmpty())
-                return url;
-        }
         auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
-        if (reSpot && !reSpot->capturedTexts().isEmpty())
-            return reSpot->capturedTexts().first();
+        if (reSpot && !reSpot->capturedTexts().isEmpty()) {
+            const QString text = reSpot->capturedTexts().first();
+            const QString url = spot->type() == Filter::HotSpot::Link ? UrlFilter::trimUrlBoundary(text) : QString();
+            return url.isEmpty() ? text : url;
+        }
     }
-
-    // No hotspot at click position — try URL continuation reconstruction
-    QString url = reconstructUrlFromContinuation(charLine, charColumn);
-    if (!url.isEmpty())
-        return url;
 
     return QString();
 }
@@ -2992,6 +3093,9 @@ bool TerminalDisplay::findFilePathAt(int x, int y, bool acrossWords, FilePathFil
         lineSpans->clear();
 
     if (!_screenWindow || !_filePathFilter)
+        return false;
+    // The text of a link the program marked may name a file: the link is meant
+    if (!markedLinkAt(x, y).url.isEmpty())
         return false;
 
     int charLine, charColumn;
@@ -3268,6 +3372,7 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
     QRegion previousArea = _mouseOverHotspotArea;
     _modifierHighlight = modifierHeld;
     _hoverLineSpans.clear();
+    _hoverLineRuns.clear();
 
     if (!modifierHeld) {
         _mouseOverHotspotArea = QRegion();
@@ -3309,6 +3414,24 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
         return static_cast<int>(Filter::HotSpot::FilePath);
     }
 
+    // A link over several rows: each of them that shows, without the indents;
+    // or one the program marked
+    const BrokenLink broken = linkAt(x, y);
+    if (!broken.spans.isEmpty()) {
+        _hoverFromSmartResolve = false;
+        _hoverLineSpans = broken.spans;
+        _hoverLineRuns = broken.runs;
+        _hoverStartLine = broken.firstLine;
+        _hoverStartCol = broken.spans.first().first;
+        _hoverEndLine = broken.firstLine + int(broken.spans.size()) - 1;
+        _hoverEndCol = broken.spans.last().second;
+        _mouseOverHotspotArea = QRegion(QRect(0, _hoverStartLine*_fontHeight + _topBaseMargin,
+                                              _columns*_fontWidth + leftMargin + 1,
+                                              (_hoverEndLine - _hoverStartLine + 1)*_fontHeight + 1));
+        update(_mouseOverHotspotArea | previousArea);
+        return static_cast<int>(Filter::HotSpot::Link);
+    }
+
     // Then try regex hotspots (URLs and file paths without filesystem match)
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot && (spot->type() == Filter::HotSpot::Link || spot->type() == Filter::HotSpot::FilePath)) {
@@ -3317,41 +3440,6 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
         _hoverStartCol = spot->startColumn();
         _hoverEndLine = spot->endLine();
         _hoverEndCol = spot->endColumn();
-
-        // For Link hotspots, extend hover bounds to cover multi-line URL continuations
-        if (spot->type() == Filter::HotSpot::Link && _screenWindow && _image) {
-            auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(spot);
-            if (reSpot && !reSpot->capturedTexts().isEmpty()) {
-                QString text = reSpot->capturedTexts().first();
-                if (text.startsWith(QLatin1String("http://")) ||
-                    text.startsWith(QLatin1String("https://")) ||
-                    text.startsWith(QLatin1String("www."))) {
-                    int totalLines = _screenWindow->windowLines();
-                    for (int line = spot->endLine() + 1; line < totalLines; ++line) {
-                        const Character* lineChars = _image + line * _columns;
-                        int lineStartCol = -1;
-                        for (int col = 0; col < _columns; ++col) {
-                            wchar_t wc = lineChars[col].character;
-                            if (wc != L' ' && wc != 0) {
-                                lineStartCol = col;
-                                break;
-                            }
-                        }
-                        if (lineStartCol < 0)
-                            break;
-                        QString lineText = readLineText(_image, _columns, line, lineStartCol);
-                        if (!isUrlContinuation(lineText))
-                            break;
-                        if (lineText.startsWith(QLatin1String("http://")) ||
-                            lineText.startsWith(QLatin1String("https://")) ||
-                            lineText.startsWith(QLatin1String("www.")))
-                            break;
-                        _hoverEndLine = line;
-                        _hoverEndCol = lineStartCol + lineText.length() - 1;
-                    }
-                }
-            }
-        }
 
         // Use a bounding rect for repaint region (underline drawn per-line in paintFilters)
         _mouseOverHotspotArea = QRegion();
@@ -3363,86 +3451,6 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
         _mouseOverHotspotArea |= bounds;
         update(_mouseOverHotspotArea | previousArea);
         return static_cast<int>(spot->type());
-    }
-
-    // No hotspot at hover position — check if we're on a URL continuation line
-    if (_screenWindow && _image) {
-        const Character* lineChars = _image + charLine * _columns;
-        int startCol = -1;
-        for (int col = 0; col < _columns; ++col) {
-            wchar_t wc = lineChars[col].character;
-            if (wc != L' ' && wc != 0) {
-                startCol = col;
-                break;
-            }
-        }
-        if (startCol >= 0) {
-            QString thisLineText = readLineText(_image, _columns, charLine, startCol);
-            if (!thisLineText.isEmpty() && isUrlContinuation(thisLineText)) {
-                // Scan backward to find the URL hotspot head
-                Filter::HotSpot* headSpot = nullptr;
-                for (int line = charLine - 1; line >= 0; --line) {
-                    Filter::HotSpot* s = _filterChain->hotSpotAt(line, startCol);
-                    if (s && s->startLine() == line && s->type() == Filter::HotSpot::Link) {
-                        headSpot = s;
-                        break;
-                    }
-                    QString prevText = readLineText(_image, _columns, line, startCol);
-                    if (prevText.isEmpty() || !isUrlContinuation(prevText))
-                        break;
-                }
-                if (headSpot) {
-                    auto *reSpot = dynamic_cast<RegExpFilter::HotSpot*>(headSpot);
-                    if (reSpot && !reSpot->capturedTexts().isEmpty()) {
-                        QString text = reSpot->capturedTexts().first();
-                        if (text.startsWith(QLatin1String("http://")) ||
-                            text.startsWith(QLatin1String("https://")) ||
-                            text.startsWith(QLatin1String("www."))) {
-                            _hoverFromSmartResolve = false;
-                            _hoverStartLine = headSpot->startLine();
-                            _hoverStartCol = headSpot->startColumn();
-                            _hoverEndLine = headSpot->endLine();
-                            _hoverEndCol = headSpot->endColumn();
-
-                            // Extend forward through continuations
-                            int totalLines = _screenWindow->windowLines();
-                            for (int line = headSpot->endLine() + 1; line < totalLines; ++line) {
-                                const Character* lc = _image + line * _columns;
-                                int lsc = -1;
-                                for (int col = 0; col < _columns; ++col) {
-                                    wchar_t wc = lc[col].character;
-                                    if (wc != L' ' && wc != 0) {
-                                        lsc = col;
-                                        break;
-                                    }
-                                }
-                                if (lsc < 0)
-                                    break;
-                                QString lt = readLineText(_image, _columns, line, lsc);
-                                if (!isUrlContinuation(lt))
-                                    break;
-                                if (lt.startsWith(QLatin1String("http://")) ||
-                                    lt.startsWith(QLatin1String("https://")) ||
-                                    lt.startsWith(QLatin1String("www.")))
-                                    break;
-                                _hoverEndLine = line;
-                                _hoverEndCol = lsc + lt.length() - 1;
-                            }
-
-                            _mouseOverHotspotArea = QRegion();
-                            QRect bounds;
-                            bounds.setCoords(0,
-                                             _hoverStartLine*_fontHeight + _topBaseMargin,
-                                             _columns*_fontWidth + leftMargin,
-                                             (_hoverEndLine+1)*_fontHeight + _topBaseMargin);
-                            _mouseOverHotspotArea |= bounds;
-                            update(_mouseOverHotspotArea | previousArea);
-                            return static_cast<int>(Filter::HotSpot::Link);
-                        }
-                    }
-                }
-            }
-        }
     }
 
     // In remote mode, try non-filesystem-verified path extraction as last resort
@@ -3473,9 +3481,20 @@ int TerminalDisplay::updateHoverHotSpot(int x, int y, bool modifierHeld, bool re
     return 0;
 }
 
-// The columns [startCol, endCol) the hover underline covers on a line between
-// _hoverStartLine and _hoverEndLine. Read by both the painted and the scene
-// graph path, so the two underline the same cells.
+// The runs of columns [first, second) the hover underline covers on a line
+// between _hoverStartLine and _hoverEndLine. Read by both the painted and the
+// scene graph path, so the two underline the same cells.
+QVector<QPair<int, int>> TerminalDisplay::hoverRunsOnLine(int line) const
+{
+    if (!_hoverLineRuns.isEmpty())
+        return _hoverLineRuns.value(line);
+    int startCol, endCol;
+    hoverColumnsOnLine(line, startCol, endCol);
+    return {{startCol, endCol}};
+}
+
+// The columns [startCol, endCol) on a line between _hoverStartLine and
+// _hoverEndLine from the first to the last that the underline covers.
 void TerminalDisplay::hoverColumnsOnLine(int line, int &startCol, int &endCol) const
 {
     const int i = line - _hoverStartLine;
@@ -3493,6 +3512,7 @@ void TerminalDisplay::clearHoverHotSpot()
     _modifierHighlight = false;
     _hoverFromSmartResolve = false;
     _hoverLineSpans.clear();
+    _hoverLineRuns.clear();
     _rowEndCache.clear(); // the hover is over: keep nothing for the next one
     QRegion previousArea = _mouseOverHotspotArea;
     _mouseOverHotspotArea = QRegion();
@@ -3559,7 +3579,11 @@ void TerminalDisplay::mouseMoveEvent(QMouseEvent* ev)
   // change link hot-spot appearance on mouse-over
   flushPendingFilters(); // consumer (hover): ensure hotspots are fresh
   Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine,charColumn);
-  if ( spot && (spot->type() == Filter::HotSpot::Link || spot->type() == Filter::HotSpot::FilePath))
+  if ( _modifierHighlight )
+  {
+    // updateHoverHotSpot() has set the area, and knows links the filter does not
+  }
+  else if ( spot && (spot->type() == Filter::HotSpot::Link || spot->type() == Filter::HotSpot::FilePath))
   {
     QRegion previousHotspotArea = _mouseOverHotspotArea;
     _mouseOverHotspotArea = QRegion();
@@ -4804,6 +4828,7 @@ void TerminalDisplay::clearImage()
     _image[i].backgroundColor = CharacterColor(COLOR_SPACE_DEFAULT,
                                                DEFAULT_BACK_COLOR);
     _image[i].rendition = DEFAULT_RENDITION;
+    _image[i].link = 0;
   }
 }
 
@@ -6172,10 +6197,11 @@ void TerminalDisplay::buildGpuNodes(QSGNode *root)
         // GPU-rendered glyphs. Color is the hovered cell's foreground, matching
         // the underlined text (legacy uses the char-under-cursor pen color).
         if (drawHoverUnderline && line >= _hoverStartLine && line <= _hoverEndLine) {
-            int hlStart, hlEnd;
-            hoverColumnsOnLine(line, hlStart, hlEnd);
-            const qreal uw = (hlEnd - hlStart) * _fontWidth - 2; // -1px each side
-            if (hlEnd > hlStart && uw >= 1.0) {
+            const auto runs = hoverRunsOnLine(line);
+            for (const auto &[hlStart, hlEnd] : runs) {
+                const qreal uw = (hlEnd - hlStart) * _fontWidth - 2; // -1px each side
+                if (hlEnd <= hlStart || uw < 1.0)
+                    continue;
                 const qreal ux = _leftMargin + hlStart * _fontWidth + 1;
                 const qreal baseY = _topMargin + _fontHeight * line + _fontAscent + _lineSpacing;
                 const qreal uy = baseY + hoverUnderlineOffset;
@@ -6593,6 +6619,13 @@ void TerminalDisplay::itemChange(ItemChange change, const ItemChangeData & value
                 scheduleVisibleRepaint();
             }
         }
+        break;
+    case QQuickItem::ItemSceneChange:
+        // In another window (a tab moved there) the item is drawn on a node
+        // made anew, which holds none of the picture: painted for the cursor's
+        // blink alone, it would show the cursor and nothing else.
+        if (value.window)
+            update();
         break;
     default:
         break;

@@ -25,7 +25,10 @@
 
 // Qt
 #include <QHash>
+#include <QPair>
 #include <QSet>
+#include <QString>
+#include <QStringList>
 
 // Local
 #include "CharacterColor.h"
@@ -94,6 +97,13 @@ public:
   CharacterColor  backgroundColor;
 
   /**
+   * The number of the link this character is part of, 0 for none: see LinkTable.
+   * It changes nothing in how the character looks, so the comparisons below
+   * leave it out.
+   */
+  quint16 link = 0;
+
+  /**
    * Returns true if this character has a transparent background when
    * it is drawn with the specified @p palette.
    */
@@ -131,6 +141,9 @@ public:
       return (rendition & RE_EXTENDED_CHAR) ? false : QChar(character).isSpace();
   }
 };
+
+// The link number lies in what was padding: a history holds millions of these.
+static_assert(sizeof(Character) == 16, "a Character takes 16 bytes");
 
 inline bool operator == (const Character& a, const Character& b)
 {
@@ -232,6 +245,46 @@ private:
     // in each value is the length of the buffer, followed by the ushorts in the buffer
     // themselves.
     QHash<uint,uint*> extendedCharTable;
+};
+
+/**
+ * The addresses of the links a program marked in its output (OSC 8), by the
+ * number that the characters of each hold. The screens of an emulation share one.
+ *
+ * Lines in history hold numbers too, so a number means the same address for as
+ * long as the table lives: none is given a second time, and a link that finds
+ * no number left gets 0, which is none.
+ */
+class LinkTable
+{
+public:
+    /**
+     * Returns the number of the link to @p url. Parts of text are of one link
+     * when both their address and their id, empty for none, are the same.
+     */
+    quint16 number(const QString& url, const QString& id)
+    {
+        // Some programs make up a new id each time they draw a link again. So
+        // that they do not use up the numbers, the second half goes by address alone.
+        const QPair<QString, QString> link(url, _urls.size() < 0x8000 ? id : QString());
+        const quint16 known = _numbers.value(link);
+        const qsizetype size = link.first.size() + link.second.size();
+        if (known || _urls.size() >= 0xffff || _size + size > MaxSize)
+            return known;
+        _size += size;
+        _urls.append(url);
+        return _numbers[link] = quint16(_urls.size());
+    }
+
+    /** Returns the address of link @p number, empty for 0. */
+    QString url(quint16 number) const { return _urls.value(number - 1); }
+
+private:
+    // The characters of all addresses and ids, 32 MB: output must not fill the memory
+    static constexpr qsizetype MaxSize = 16 << 20;
+    qsizetype _size = 0;
+    QStringList _urls;                                  // of links 1, 2, ...
+    QHash<QPair<QString, QString>, quint16> _numbers;   // by address and id
 };
 
 }

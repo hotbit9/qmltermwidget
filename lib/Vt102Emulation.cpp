@@ -33,6 +33,7 @@
 #include <QEvent>
 #include <QKeyEvent>
 #include <QDebug>
+#include <QUrl>
 
 // Konsole
 #include "KeyboardTranslator.h"
@@ -261,6 +262,7 @@ void Vt102Emulation::initTokenizer()
 #define esp( )     (p ==  4  && s[3] == ' ')
 #define Xpe        (tokenBufferPos >= 2 && tokenBuffer[1] == ']')
 #define Xte        (Xpe      && (cc ==  7 || (prevCC == 27 && cc == 92) )) // 27, 92 => "\e\\" (ST, String Terminator)
+#define Xln        (tokenBufferPos == 4 && Xpe && tokenBuffer[2] == '8' && tokenBuffer[3] == ';') // in the text of an OSC 8
 #define ces(C)     (cc < 256 && (charClass[cc] & (C)) == (C) && !Xte)
 
 #define CNTL(c) ((c)-'@')
@@ -270,6 +272,12 @@ void Vt102Emulation::initTokenizer()
 // process an incoming unicode character
 void Vt102Emulation::receiveChar(wchar_t cc)
 {
+  if (Xln)
+  {
+    receiveLinkChar(cc);
+    return;
+  }
+
   if (cc == DEL)
     return; //VT100: ignore.
 
@@ -306,7 +314,7 @@ void Vt102Emulation::receiveChar(wchar_t cc)
     if (lec(1,0,ESC+128)) { s[0] = ESC; receiveChar('['); return; }
     if (les(2,1,GRP)) { return; }
     if (Xte         ) { processWindowAttributeChange(); resetTokenizer(); return; }
-    if (Xpe         ) { prevCC = cc; return; }
+    if (Xpe         ) { prevCC = cc; if (Xln) _linkText.resize(0); return; }
     if (lec(3,2,'?')) { return; }  // CSI private parameter prefixes:
     if (lec(3,2,'>')) { return; }  // ECMA-48 defines < = > ? (0x3C–0x3F)
     if (lec(3,2,'!')) { return; }  // as private-use bytes in CSI sequences.
@@ -389,6 +397,65 @@ void Vt102Emulation::receiveChar(wchar_t cc)
     return;
   }
 }
+
+// Takes the next character of the text of an OSC 8, up to the BEL or ST that
+// ends it. An end that never comes must not cost the output after it, so a new
+// line or another escape sequence, which no address holds, ends it as well: the
+// link is dropped then, and the character handled as anywhere else.
+void Vt102Emulation::receiveLinkChar(wchar_t cc)
+{
+  const bool escaped = prevCC == ESC;
+  prevCC = cc;
+  if (cc == 7 || (escaped && cc == '\\'))
+  {
+    resetTokenizer();
+    processLink();
+  }
+  else if (escaped || (cc >= CNTL('J') && cc <= CNTL('M')) || cc == CNTL('X') || cc == CNTL('Z'))
+  {
+    resetTokenizer();
+    _currentScreen->setCurrentLink();
+    if (escaped)
+      receiveChar(ESC);
+    receiveChar(cc);
+  }
+  else if (cc != ESC && _linkText.size() <= MAX_LINK_TEXT)
+  {
+    // An address is plain ASCII: what is not is taken for a space, with which
+    // processLink() finds it not valid.
+    _linkText += QLatin1Char(cc > ' ' && cc < DEL ? char(cc) : ' ');
+  }
+}
+
+// The text displayed after an OSC 8 is a link to its address, until the next
+// one; an empty address only ends the link. What a program prints is not to be
+// trusted: only a valid address of a web page makes a link, and one that is too
+// long is not cut. After any other the text is no link, nor part of the last one.
+void Vt102Emulation::processLink()
+{
+  const int split = _linkText.indexOf(QLatin1Char(';'));
+  const QString address = _linkText.mid(split + 1);
+  const QUrl url(address, QUrl::StrictMode);
+  const QString scheme = url.scheme();
+  if (split < 0 || _linkText.size() > MAX_LINK_TEXT || address.size() > MAX_LINK_ADDRESS
+      || !url.isValid() || url.host().isEmpty()
+      || (scheme != QLatin1String("http") && scheme != QLatin1String("https")))
+  {
+    _currentScreen->setCurrentLink();
+    return;
+  }
+
+  QString id;
+  const QStringList parameters = _linkText.left(split).split(QLatin1Char(':'));
+  for (const QString& parameter : parameters)
+  {
+    if (parameter.startsWith(QLatin1String("id=")))
+      id = parameter.mid(3);
+  }
+  // QUrl gives the scheme in lower case, as those who read the address expect it
+  _currentScreen->setCurrentLink(scheme + address.mid(scheme.size()), id);
+}
+
 void Vt102Emulation::processWindowAttributeChange()
 {
   // Describes the window or terminal session attribute to change
@@ -843,7 +910,7 @@ void Vt102Emulation::processToken(int token, wchar_t p, int q)
     case TY_CSI_PR('u',    2) :                                               break; //KITTY
 
     //FIXME: weird DEC reset sequence
-    case TY_CSI_PE('p'      ) : /* IGNORED: reset         (        ) */ break;
+    case TY_CSI_PE('p'      ) : _currentScreen->setCurrentLink(); /* else IGNORED: reset */ break;
 
     //FIXME: when changing between vt52 and ansi mode evtl do some resetting.
     case TY_VT52('A'      ) : _currentScreen->cursorUp             (         1); break; //VT52
@@ -1362,6 +1429,9 @@ void Vt102Emulation::setMode(int m)
     break;
 
     case MODE_BracketedPaste:
+        // Shells turn this on at each prompt: the program before it has ended,
+        // and may have left a link open.
+        _currentScreen->setCurrentLink();
         emit programBracketedPasteModeChanged(true);
 
     break;

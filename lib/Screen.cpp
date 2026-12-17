@@ -1498,6 +1498,7 @@ void Screen::resizeImage(int new_lines, int new_columns)
                         pad.foregroundColor = src[logicalCharIdx].foregroundColor;
                         pad.backgroundColor = src[logicalCharIdx].backgroundColor;
                         pad.rendition = src[logicalCharIdx].rendition;
+                        pad.link = src[logicalCharIdx].link;
                         physLine.append(pad);
                         colsUsed += 1;
                     }
@@ -2027,6 +2028,7 @@ void Screen::reset(bool clearScreen)
     _bottomMargin=lines-1;
 
     setDefaultRendition();
+    setCurrentLink();
     saveCursor();
 
     if ( clearScreen )
@@ -2096,6 +2098,12 @@ void Screen::initTabStops()
 
 void Screen::newLine()
 {
+    // A program may end, or be stopped, before it closes its link. The text of
+    // one takes fewer lines than this; all that follows is not part of it.
+    static const int MaxLinkLineFeeds = 64;
+    if (_currentLink && ++_linkLineFeeds >= MaxLinkLineFeeds)
+        _currentLink = 0;
+
     if (getMode(MODE_NewLine))
         toStartOfLine();
     index();
@@ -2182,6 +2190,8 @@ void Screen::displayCharacter(wchar_t c)
             uint chars[2] = { static_cast<uint>(currentChar.character), static_cast<uint>(c) };
             currentChar.rendition |= RE_EXTENDED_CHAR;
             currentChar.character = ExtendedCharTable::instance.createExtendedChar(chars, 2);
+            // currentChar is not to be used below: a new line or a longer row moves it.
+            const auto flag = currentChar.character;
 
             // when there is a pair of flag codes
             if (w > 0)
@@ -2210,6 +2220,7 @@ void Screen::displayCharacter(wchar_t c)
                 ch.foregroundColor = effectiveForeground;
                 ch.backgroundColor = effectiveBackground;
                 ch.rendition = effectiveRendition;
+                ch.link = _currentLink;
 
                 if (getMode(MODE_Insert))
                 {
@@ -2218,7 +2229,7 @@ void Screen::displayCharacter(wchar_t c)
 
                 lastPos = loc(cuX,cuY);
                 checkSelection(lastPos, lastPos);
-                lastDrawnChar = currentChar.character;
+                lastDrawnChar = flag;
 
                 cuX++;
             }
@@ -2275,6 +2286,7 @@ notcombine:
     currentChar.foregroundColor = effectiveForeground;
     currentChar.backgroundColor = effectiveBackground;
     currentChar.rendition = effectiveRendition;
+    currentChar.link = _currentLink;
 
     lastDrawnChar = c;
 
@@ -2292,6 +2304,7 @@ notcombine:
         ch.foregroundColor = effectiveForeground;
         ch.backgroundColor = effectiveBackground;
         ch.rendition = effectiveRendition;
+        ch.link = _currentLink;
 
         w--;
     }

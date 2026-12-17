@@ -730,6 +730,7 @@ void CompactHistoryLine::getCharacter ( int index, Character &r )
   r.rendition = formatArray[formatPos].rendition;
   r.foregroundColor = formatArray[formatPos].fgColor;
   r.backgroundColor = formatArray[formatPos].bgColor;
+  r.link = 0; // not kept here
 }
 
 void CompactHistoryLine::getCharacters ( Character* array, int length, int startColumn )

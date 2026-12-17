@@ -386,6 +386,25 @@ public:
     bool isAlternateScreen() const { return _isAlternateScreen; }
 
     /**
+     * Makes the characters displayed from now on part of the link to @p url
+     * with @p id (OSC 8), or of none when @p url is empty. A cell that is
+     * erased or inserted is part of none.
+     */
+    void setCurrentLink(const QString& url = QString(), const QString& id = QString())
+    {
+        _currentLink = url.isEmpty() ? 0 : _links->number(url, id);
+        _linkLineFeeds = 0;
+    }
+    /** The address of link @p number (Character::link), empty for 0. */
+    QString linkUrl(quint16 number) const { return _links->url(number); }
+    /**
+     * Gives this screen the links of @p other: a number must mean the same
+     * address on both screens of an emulation, as a view may still hold the
+     * characters of the one while it changes to the other.
+     */
+    void shareLinks(const Screen& other) { _links = other._links; }
+
+    /**
      * Returns the current screen image.
      * The result is an array of Characters of size [getLines()][getColumns()] which
      * must be freed by the caller after use.
@@ -866,6 +885,11 @@ private:
     CharacterColor effectiveForeground; // These are derived from
     CharacterColor effectiveBackground; // the cu_* variables above
     quint8 effectiveRendition;          // to speed up operation
+
+    // links ---------------------
+    std::shared_ptr<LinkTable> _links = std::make_shared<LinkTable>();
+    quint16 _currentLink = 0;           // see setCurrentLink()
+    int _linkLineFeeds = 0;             // since it was set, see newLine()
 
     class SavedState
     {

@@ -532,11 +532,11 @@ QString UrlFilter::trimUrlBoundary(const QString& url)
         // Trailing characters that terminate a URL in prose but are almost never
         // part of the address: sentence punctuation and quotes (straight and
         // typographic). This is the single boundary point feeding BOTH the
-        // context-menu Copy (hotSpotTextAt -> reconstructMultiLineUrl) and Open
+        // context-menu Copy (TerminalDisplay::hotSpotTextAt) and Open
         // (activateHotSpot -> HotSpot::activate), plus the raw-line reconstruction,
         // so cleaning here fixes all of them at once. The regex already excludes a
         // trailing '"'/'\'' from a single-line capture; this also covers the
-        // reconstructed-from-raw-line case where readLineText grabs an adjacent
+        // link read from its rows (brokenLinkAt), where the text holds an adjacent
         // quote (e.g. echo "https://example.com"). Closing brackets are handled by
         // the balance check below (dropped only when they have no matching opener).
         if (last == QLatin1Char('!') ||
