@@ -336,7 +336,17 @@ public:
     void setWorkingDirectory(const QString& dir);
     QString workingDirectory() const { return _workingDir; }
     void setEditorCommand(const QString& cmd);
-    static bool openInEditor(const QString& resolvedPath, int line = 1, int col = 1, const QString& editorCmd = QString());
+    static bool openInEditor(const QString& path, int line = 1, int col = 1, const QString& editorCmd = QString());
+    /**
+     * Opens a folder in Finder. An app or another package, which would run or
+     * open in its app, is only shown there.
+     */
+    static bool openFolder(const QString& path);
+    /**
+     * Opens a file in the app of its type when that app only shows it, else as
+     * text or shown in Finder, so that nothing is run; a folder as openFolder().
+     */
+    static bool openPath(const QString& path);
     /** Replaces a leading "~" or "~/" with the home folder. */
     static QString expandHome(const QString& path);
     /**

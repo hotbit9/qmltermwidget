@@ -582,14 +582,16 @@ public:
     Q_INVOKABLE int hotSpotTypeAt(int x, int y);
     Q_INVOKABLE bool activateHotSpotAt(int x, int y, const QString& action = QString());
     /// Opens a link the user activated: an http or https one through
-    /// webLinkActivated when something is connected to it, any other with the
-    /// system's handler.
+    /// webLinkActivated when something is connected to it, else with the
+    /// system's handler, as a mailto one. Any other does nothing: a file: or an
+    /// smb: link in a program's output could start an app.
     void openLink(const QUrl &url);
     Q_INVOKABLE QString hotSpotFilePathAt(int x, int y);
     Q_INVOKABLE QString hotSpotTextAt(int x, int y);
     Q_INVOKABLE void setFilePathWorkDir(const QString& dir);
     Q_INVOKABLE void setFilePathEditorCommand(const QString& cmd);
     Q_INVOKABLE bool resolveAndOpenFileAt(int x, int y);
+    Q_INVOKABLE bool openFolder(const QString& path) { return FilePathFilter::openFolder(path); }
     // The existing file or folder under the pointer: { path (absolute), text
     // (as shown, with any :line:col), line, column, isDir }, or an empty map
     Q_INVOKABLE QVariantMap resolveFilePathInfoAt(int x, int y);

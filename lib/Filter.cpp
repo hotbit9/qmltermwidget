@@ -24,6 +24,8 @@
 #include <iostream>
 #include <cstdlib>
 #include <utility>
+#include <sys/stat.h>
+#include <sys/xattr.h>
 
 // Qt
 #include <QAction>
@@ -35,6 +37,7 @@
 #include <QSharedData>
 #include <QFile>
 #include <QFileInfo>
+#include <QMimeDatabase>
 #include <QDir>
 #include <QProcess>
 #include <QStandardPaths>
@@ -719,9 +722,54 @@ void FilePathFilter::HotSpot::setEditorCommand(const QString& cmd)
     _editorCommand = cmd;
 }
 
-bool FilePathFilter::openInEditor(const QString& resolvedPath, int line, int col, const QString& editorCmd)
+// What macOS's `open` is given to show the file @p path without running it. The
+// app of its type would run a script, an installer or a .jar, and go wherever a
+// .webloc leads, so a file opens with it only when that app just shows it. Text
+// opens in the text editor, and anything else is shown in Finder.
+static QStringList openArguments(const QString& path)
 {
-    if (resolvedPath.isEmpty() || !QFile::exists(resolvedPath))
+    // Pictures, sounds, films, PDFs, and the documents that hold no macros
+    static const QStringList shownByTheirApp = QStringLiteral(
+        "png jpg jpeg gif tif tiff bmp webp heic heif avif ico icns jp2 psd "
+        "mp3 m4a aac wav aif aiff flac caf ogg opus mp4 m4v mov mkv webm avi mpg mpeg "
+        "pdf rtf docx xlsx pptx pages numbers key").split(QLatin1Char(' '));
+
+    // What a symbolic link leads to is what opens
+    const QFileInfo file(QFileInfo(path).canonicalFilePath());
+    const QString target = file.filePath();
+    const QByteArray name = QFile::encodeName(target);
+
+    // A Finder alias opens what it leads to, whatever its own name. A pipe or a
+    // file still in iCloud is not read: the GUI thread would wait for a writer,
+    // or for the download.
+    struct stat st;
+    if (!file.isFile() || file.isAlias() || ::stat(name.constData(), &st) != 0 || (st.st_flags & SF_DATALESS))
+        return { QStringLiteral("-R"), target };
+
+    // The name picks the app, and some apps go by the content: it has to be of
+    // the kind the name says, a document's at least the archive it is made of.
+    const QMimeDatabase types;
+    const QMimeType named = types.mimeTypeForFile(file, QMimeDatabase::MatchExtension);
+    const QMimeType content = types.mimeTypeForFile(file, QMimeDatabase::MatchContent);
+    const QString kind = content.name().section(QLatin1Char('/'), 0, 0, QString::SectionIncludeTrailingSep);
+    const bool asNamed = !content.isDefault()
+        && (named.inherits(content.name()) || (kind != QLatin1String("application/") && named.name().startsWith(kind)));
+
+    // The attribute is Get Info's app for this one file, which can come with it
+    if (asNamed && shownByTheirApp.contains(file.suffix().toLower()) && !file.isExecutable()
+        && getxattr(name.constData(), "com.apple.LaunchServices.OpenWith", nullptr, 0, 0, 0) < 0)
+        return { target };
+    if (content.inherits(QStringLiteral("text/plain")) || file.size() == 0)
+        return { QStringLiteral("-t"), target };
+    return { QStringLiteral("-R"), target };
+}
+
+bool FilePathFilter::openInEditor(const QString& path, int line, int col, const QString& editorCmd)
+{
+    // Absolute, as a name that starts with "+" or "-" would be taken for an
+    // option, and vim runs a command given as one.
+    const QString resolvedPath = QDir::current().absoluteFilePath(path);
+    if (path.isEmpty() || !QFile::exists(resolvedPath))
         return false;
 
     // Determine editor
@@ -787,8 +835,27 @@ bool FilePathFilter::openInEditor(const QString& resolvedPath, int line, int col
         return QProcess::startDetached(editor, args);
     }
 
-    // Fallback: open with default app via macOS `open`
-    return QProcess::startDetached(QLatin1String("open"), { resolvedPath });
+    // Fallback: macOS `open`
+    return openPath(resolvedPath);
+}
+
+bool FilePathFilter::openPath(const QString& path)
+{
+    if (!QFile::exists(path))
+        return false;
+    if (QFileInfo(path).isDir())
+        return openFolder(path);
+    return QProcess::startDetached(QLatin1String("open"), openArguments(path));
+}
+
+bool FilePathFilter::openFolder(const QString& path)
+{
+    const QFileInfo folder(QFileInfo(path).canonicalFilePath());
+    if (!folder.exists())
+        return false;
+    if (folder.isDir() && !folder.isBundle())
+        return QDesktopServices::openUrl(QUrl::fromLocalFile(folder.filePath()));
+    return QProcess::startDetached(QLatin1String("open"), { QStringLiteral("-R"), folder.filePath() });
 }
 
 QString FilePathFilter::expandHome(const QString& path)
@@ -1321,10 +1388,8 @@ void FilePathFilter::HotSpot::activate(const QString& action)
         resolvedPath = QDir(_workingDir).absoluteFilePath(resolvedPath);
     }
 
-    // Open directories in the platform file manager (Finder on macOS)
-    QFileInfo fi(resolvedPath);
-    if (fi.isDir()) {
-        QDesktopServices::openUrl(QUrl::fromLocalFile(resolvedPath));
+    if (QFileInfo(resolvedPath).isDir()) {
+        FilePathFilter::openFolder(resolvedPath);
         return;
     }
 

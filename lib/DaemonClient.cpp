@@ -210,6 +210,19 @@ bool DaemonClient::connectToDaemon()
         return false;
     }
 
+    // Another account can make the socket's folder in /tmp before our daemon
+    // does, and listen there: it is sent nothing, and nothing it sent is read.
+    uid_t uid;
+    gid_t gid;
+    if (getpeereid(static_cast<int>(_socket->socketDescriptor()), &uid, &gid) != 0 || uid != getuid()) {
+        _socket->disconnect(this);
+        _socket->abort();
+        QString err = QStringLiteral("Refused the daemon at %1: another account of this Mac runs it").arg(path);
+        qWarning() << "DaemonClient:" << err;
+        emit connectionError(err);
+        return false;
+    }
+
     // --- HELLO handshake (synchronous) ---
     // Block the readyRead signal during handshake so _onReadyRead doesn't
     // consume the HELLO_OK response before we can read it here.

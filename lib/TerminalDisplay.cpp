@@ -2706,12 +2706,13 @@ int TerminalDisplay::hotSpotTypeAt(int x, int y)
 void TerminalDisplay::openLink(const QUrl &url)
 {
     const QString scheme = url.scheme().toLower();
-    if ((scheme == QLatin1String("http") || scheme == QLatin1String("https"))
-            && isSignalConnected(QMetaMethod::fromSignal(&TerminalDisplay::webLinkActivated))) {
+    const bool web = scheme == QLatin1String("http") || scheme == QLatin1String("https");
+    if (web && isSignalConnected(QMetaMethod::fromSignal(&TerminalDisplay::webLinkActivated))) {
         emit webLinkActivated(url);
         return;
     }
-    QDesktopServices::openUrl(url);
+    if (web || scheme == QLatin1String("mailto"))
+        QDesktopServices::openUrl(url);
 }
 
 bool TerminalDisplay::activateHotSpotAt(int x, int y, const QString& action)
@@ -2770,7 +2771,9 @@ QString TerminalDisplay::hotSpotFilePathAt(int x, int y)
     Filter::HotSpot* spot = _filterChain->hotSpotAt(charLine, charColumn);
     if (spot && spot->type() == Filter::HotSpot::FilePath) {
         auto *fpSpot = static_cast<FilePathFilter::HotSpot*>(spot);
-        return QString(QLatin1String("%1:%2:%3")).arg(fpSpot->filePath()).arg(fpSpot->lineNumber()).arg(fpSpot->columnNumber());
+        // In one arg() call: the path, the terminal's text, can hold a %1 itself.
+        return QString(QLatin1String("%1:%2:%3")).arg(fpSpot->filePath(), QString::number(fpSpot->lineNumber()),
+                                                      QString::number(fpSpot->columnNumber()));
     }
     return QString();
 }
@@ -3136,10 +3139,8 @@ bool TerminalDisplay::resolveAndOpenFileAt(int x, int y)
     if (!findFilePathAt(x, y, true, match, sl, sc, el, ec))
         return false;
 
-    if (match.isDir) {
-        // Open directories in the platform file manager (Finder on macOS)
-        return QDesktopServices::openUrl(QUrl::fromLocalFile(match.path));
-    }
+    if (match.isDir)
+        return openFolder(match.path);
     return FilePathFilter::openInEditor(match.path, match.line, match.column);
 }
 
@@ -4300,6 +4301,13 @@ void TerminalDisplay::emitSelection(bool useXselection,bool appendReturn)
   // Paste Clipboard by simulating keypress events
   QString text = QApplication::clipboard()->text(useXselection ? QClipboard::Selection :
                                                                  QClipboard::Clipboard);
+  // Of the control characters only tabs and line breaks are text. The others
+  // act as keys, and an ESC[201~ would end the bracketed paste before its
+  // time: what comes after it would run.
+  text.removeIf([](QChar c) {
+      return c.category() == QChar::Other_Control && c != QLatin1Char('\t')
+          && c != QLatin1Char('\r') && c != QLatin1Char('\n');
+  });
   if ( ! text.isEmpty() )
   {
     text.replace(QLatin1String("\r\n"), QLatin1String("\n"));
