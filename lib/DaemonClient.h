@@ -566,6 +566,9 @@ signals:
     /// `sessionId` (MSG_TAB_TURN, CAP2_APP_NOTICE only); after each handshake,
     /// once for each turn under way then.
     void sessionTurn(const QString &sessionId, bool busy);
+    /// The tab `from` acted on or wrote to `to` (MSG_TAB_LINK, CAP2_TAB_LINK
+    /// only): `kind` a TabLinkKind, at `unixMs`. Never what was said.
+    void tabLinked(const QString &from, const QString &to, int kind, qint64 unixMs);
     /// These asks come from one request and are shown as one
     /// (MSG_TAB_HANDOVER_GROUP); it comes before the asks it names.
     void tabHandoverGrouped(quint32 groupId, const QVariantList &askIds);

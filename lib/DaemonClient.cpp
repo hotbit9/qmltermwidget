@@ -44,7 +44,8 @@ namespace Konsole {
 static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
-    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE | CAP2_PROMPT_SOURCE;
+    CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE | CAP2_PROMPT_SOURCE |
+    CAP2_TAB_LINK;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B vlen][version][TLV items]
@@ -3181,6 +3182,24 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         emit sessionTurn(QString::fromLatin1(reinterpret_cast<const char *>(payload),
                                              static_cast<int>(SESSION_ID_LEN)),
                          payload[SESSION_ID_LEN] == 1);
+        break;
+    }
+
+    case MSG_TAB_LINK: {
+        // [36B from][36B to][1B kind][8B unix_ms], from a daemon that granted
+        // CAP2_TAB_LINK only. A kind this app does not know is a later daemon's:
+        // passed over, as the protocol asks.
+        if (!(_capabilities2 & CAP2_TAB_LINK)) break;
+        if (len != TAB_LINK_LEN) {
+            qWarning() << "DaemonClient: TAB_LINK payload is malformed";
+            break;
+        }
+        const uint8_t kind = payload[SESSION_ID_LEN * 2];
+        if (kind == 0 || kind > TAB_LINK_KIND_LAST) break;
+        emit tabLinked(QString::fromLatin1(reinterpret_cast<const char *>(payload), static_cast<int>(SESSION_ID_LEN)),
+                       QString::fromLatin1(reinterpret_cast<const char *>(payload + SESSION_ID_LEN),
+                                           static_cast<int>(SESSION_ID_LEN)),
+                       kind, static_cast<qint64>(read_u64_le(payload + SESSION_ID_LEN * 2 + 1)));
         break;
     }
 
