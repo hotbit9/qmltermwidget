@@ -579,6 +579,13 @@ public:
     void disableBracketedPasteMode(bool disable) { _disabledBracketedPasteMode = disable; }
     bool bracketedPasteModeIsDisabled() const { return _disabledBracketedPasteMode; }
 
+    /// When what this display shows last changed, in ms since the epoch; 0
+    /// before it has. The program's output, mostly: its screen window reports
+    /// a selection cleared and a scroll the same way. Kept whether the display
+    /// is drawn or not, for the app's overview of every pane, which reads it;
+    /// Session's activity is reported only while it is monitored.
+    Q_INVOKABLE double lastOutputMs() const { return _lastOutputMs; }
+
     Q_INVOKABLE int hotSpotTypeAt(int x, int y);
     Q_INVOKABLE bool activateHotSpotAt(int x, int y, const QString& action = QString());
     /// Opens a link the user activated: an http or https one through
@@ -1683,6 +1690,8 @@ private:
     // preserved. Touched on the render thread (set) under the GUI-thread-blocked
     // sync window and on the GUI thread (clear) — never concurrently.
     bool _gpuImagePaintedQueued = false;
+
+    double _lastOutputMs = 0;   // lastOutputMs()
 
 public:
     static void setTransparencyEnabled(bool enable)

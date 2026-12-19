@@ -47,6 +47,7 @@
 #include <QKeyEvent>
 #include <QEvent>
 #include <QTime>
+#include <QDateTime>
 #include <QFile>
 #include <QGridLayout>
 #include <QLabel>
@@ -172,6 +173,8 @@ void TerminalDisplay::setScreenWindow(ScreenWindow* window)
     {
         connect(_screenWindow, &ScreenWindow::outputChanged, this, &TerminalDisplay::updateLineProperties);
         connect(_screenWindow, &ScreenWindow::outputChanged, this, &TerminalDisplay::updateImage);
+        connect(_screenWindow, &ScreenWindow::outputChanged, this,
+                [this] { _lastOutputMs = double(QDateTime::currentMSecsSinceEpoch()); });
         connect(_screenWindow, &ScreenWindow::selectionChanged, this, &TerminalDisplay::updateImage);
         connect(_screenWindow, &ScreenWindow::scrollToEnd, this, &TerminalDisplay::scrollToEnd);
         window->setWindowLines(_lines);
