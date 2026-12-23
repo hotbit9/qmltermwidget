@@ -688,7 +688,7 @@ static bool matchVariantAtRow(const QVector<QString> &rows, int qrow, const AAVa
     // that approve DIFFERENT commands. Bash's generic two-option box renders the
     // IDENTICAL text ("Do you want to proceed?" / "1. Yes" / "2. No") for every
     // command, so a key over only the question + options COLLIDES across distinct
-    // prompts — the second box would be wrongly latched and never get its "1" (it
+    // prompts — the second box would be wrongly latched and never get its answer (it
     // hangs). Fold in the COMMAND-CONTEXT rows above the question (the command
     // preview + any "Command contains…"/"too long…" warning) down THROUGH the last
     // option/footer row. That span is STATIC while a box waits — only the todo/

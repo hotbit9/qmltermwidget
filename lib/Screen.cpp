@@ -2444,6 +2444,18 @@ int Screen::getCursorY() const
     return cuY;
 }
 
+Character Screen::pen() const
+{
+    return Character(' ', currentForeground, currentBackground, currentRendition);
+}
+
+Character Screen::savedPen(int &column, int &line) const
+{
+    column = savedState.cursorColumn;
+    line = savedState.cursorLine;
+    return Character(' ', savedState.foreground, savedState.background, savedState.rendition);
+}
+
 void Screen::clearImage(int loca, int loce, char c)
 {
     int scr_TL=loc(0,history->getLines());
@@ -3293,6 +3305,278 @@ void Screen::appendHistoricalCells(const QVector<Character> &cells, bool wrapped
         else
             selBegin = selBottomRight;
     }
+}
+
+namespace {
+
+// A line as it reads across the rows it wraps over, for finding where a saved
+// copy of history and the history there is now say the same. Only letters,
+// digits and signs count, a rule's run once, as in HistoryReprint::Text: a
+// width that changed in between moves text across rows and pads it.
+struct TextLine
+{
+    quint64 hash;
+    int weight;     // the characters that count in it
+    int firstRow;   // its first row in what it was read from
+};
+
+class TextLineReader
+{
+public:
+    void add(const Character* cells, int count, bool wrapped)
+    {
+        if (_first < 0)
+            _first = _row;
+        for (int k = 0; k < count; ++k) {
+            const quint32 ch = asSaved(cells[k]);
+            if (ch == 0 || QChar::isSpace(char32_t(ch)))
+                continue;
+            if (ch >= 0x2500 && ch <= 0x257F && ch == _last)
+                continue;
+            _hash = (_hash ^ ch) * kPrime;
+            _last = ch;
+            ++_weight;
+        }
+        ++_row;
+        if (!wrapped)
+            endLine();
+    }
+    // Blank lines are left out: a pane gets some as it is laid out, and a
+    // replay need not have the same.
+    QVector<TextLine> take()
+    {
+        endLine();
+        return std::move(_lines);
+    }
+
+private:
+    static constexpr quint64 kBasis = 0xcbf29ce484222325ULL;   // FNV-1a
+    static constexpr quint64 kPrime = 0x100000001b3ULL;
+
+    // The character as a .enc gives it back: a combined one as its first code
+    // point, one beyond 16 bits as '?' (Session.cpp's readRenderedRows()).
+    static quint32 asSaved(const Character& c)
+    {
+        quint32 ch = quint32(c.character);
+        if (c.rendition & RE_EXTENDED_CHAR) {
+            ushort length = 0;
+            const uint* chars = ExtendedCharTable::instance.lookupExtendedChar(ch, length);
+            ch = chars && length > 0 ? chars[0] : quint32(' ');
+        }
+        return ch <= 0xFFFF ? ch : quint32('?');
+    }
+    void endLine()
+    {
+        if (_first >= 0 && _weight > 0)
+            _lines.append({_hash, _weight, _first});
+        _hash = kBasis;
+        _weight = 0;
+        _first = -1;
+        _last = 0;
+    }
+
+    QVector<TextLine> _lines;
+    quint64 _hash = kBasis;
+    int _weight = 0;
+    int _first = -1;
+    int _row = 0;
+    quint32 _last = 0;
+};
+
+// How many of the first rows of `saved` hold what `now` does not: those before
+// the part of `saved` that `now` has as well. `now` may begin at the same line,
+// later (a daemon's replay begins at what its ring still holds, or at a session
+// started again), or earlier (the copy keeps only its newest rows); it goes on
+// past the end of `saved`. A line the two read differently in between (a
+// repaint left out of one history and not the other) moves the split only when
+// it outweighs what both have before it.
+int rowsOnlySaved(const QVector<TextLine>& saved, int savedRows, const QVector<TextLine>& now)
+{
+    if (saved.isEmpty())
+        return 0;
+    if (now.isEmpty())
+        return savedRows;
+
+    QHash<quint64, QVector<int>> where;     // each line's places in `now`, in order
+    where.reserve(now.size());
+    for (int j = 0; j < int(now.size()); ++j)
+        where[now[j].hash].append(j);
+    QHash<quint64, int> timesSaved;
+    timesSaved.reserve(saved.size());
+    for (const TextLine& line : saved)
+        ++timesSaved[line.hash];
+
+    // First the lines found once in each, as far as they keep one order in
+    // both (as patience diff does): the longest such chain, so that a line
+    // that merely happens to be in both cannot pull the rest out of place.
+    QVector<int> pairI, pairJ;
+    for (int i = 0; i < int(saved.size()); ++i) {
+        const auto it = where.constFind(saved[i].hash);
+        if (it != where.constEnd() && it->size() == 1 && timesSaved.value(saved[i].hash) == 1) {
+            pairI.append(i);
+            pairJ.append(it->first());
+        }
+    }
+    QVector<int> ends;      // for each length, the pair the chain ending lowest in `now` ends at
+    QVector<int> previous(pairI.size(), -1);
+    for (int k = 0; k < int(pairI.size()); ++k) {
+        const auto at = std::lower_bound(ends.begin(), ends.end(), pairJ[k],
+                                         [&](int end, int j) { return pairJ[end] < j; });
+        previous[k] = at == ends.begin() ? -1 : *(at - 1);
+        if (at == ends.end())
+            ends.append(k);
+        else
+            *at = k;
+    }
+    QVector<int> chain;
+    for (int k = ends.isEmpty() ? -1 : ends.last(); k >= 0; k = previous[k])
+        chain.append(k);
+    std::reverse(chain.begin(), chain.end());
+
+    // Then the lines around and between those: each where it is next in
+    // `now`, within reach of the line matched last, going away from the chain.
+    static constexpr int kReach = 64;
+    QVector<int> match(saved.size(), -1);   // its place in `now`; -1, none
+    const auto find = [&where](quint64 hash, int from, int to, bool last) {
+        const auto it = where.constFind(hash);
+        if (it == where.constEnd() || from >= to)
+            return -1;
+        const auto at = std::lower_bound(it->cbegin(), it->cend(), last ? to : from);
+        if (last)
+            return at != it->cbegin() && *(at - 1) >= from ? *(at - 1) : -1;
+        return at != it->cend() && *at < to ? *at : -1;
+    };
+    // `saved`'s lines from i on, after `now`'s line j - 1 and before jEnd.
+    const auto forward = [&](int i, int iEnd, int j, int jEnd) {
+        for (; i < iEnd && j < jEnd; ++i) {
+            const int at = find(saved[i].hash, j, qMin(jEnd, j + kReach), false);
+            if (at >= 0) {
+                match[i] = at;
+                j = at + 1;
+            }
+        }
+    };
+    // `saved`'s lines before iEnd, from the last, before `now`'s line jEnd.
+    const auto backward = [&](int iEnd, int jEnd) {
+        for (int i = iEnd - 1, j = jEnd; i >= 0 && j > 0; --i) {
+            const int at = find(saved[i].hash, qMax(0, j - kReach), j, true);
+            if (at >= 0) {
+                match[i] = at;
+                j = at;
+            }
+        }
+    };
+    if (chain.isEmpty()) {
+        forward(0, int(saved.size()), 0, int(now.size()));
+    } else {
+        backward(pairI[chain.first()], pairJ[chain.first()]);
+        for (int c = 0; c < int(chain.size()); ++c) {
+            const int i = pairI[chain[c]], j = pairJ[chain[c]];
+            const bool lastOne = c + 1 == int(chain.size());
+            match[i] = j;
+            forward(i + 1, lastOne ? int(saved.size()) : pairI[chain[c + 1]],
+                    j + 1, lastOne ? int(now.size()) : pairJ[chain[c + 1]]);
+        }
+    }
+
+    // Keeping the lines before a split loses those after it that `now` does
+    // not have, and shows twice those before it that it has: the split that
+    // costs the fewest characters so, the first of equal ones.
+    qint64 cost = 0;
+    for (int i = 0; i < int(saved.size()); ++i) {
+        if (match[i] < 0)
+            cost += saved[i].weight;
+    }
+    qint64 best = cost;
+    int split = 0;
+    for (int i = 0; i < int(saved.size()); ++i) {
+        cost += match[i] < 0 ? -saved[i].weight : saved[i].weight;
+        if (cost < best) {
+            best = cost;
+            split = i + 1;
+        }
+    }
+    if (split == 0)
+        return 0;
+    return split < int(saved.size()) ? saved[split].firstRow : savedRows;
+}
+
+} // namespace
+
+int Screen::keepOlderHistory(const QVector<QPair<QVector<Character>, bool>>& saved, int savedColumns)
+{
+    // Only a buffer can be written over as a whole (replaceAllLines()).
+    if (saved.isEmpty() || !dynamic_cast<HistoryScrollBuffer*>(history))
+        return 0;
+
+    TextLineReader savedText;
+    for (const auto& row : saved)
+        savedText.add(row.first.constData(), int(row.first.size()), row.second);
+    // What the replay left: history, then the screen, whose rows may have
+    // been history when the copy was made.
+    TextLineReader nowText;
+    const int histLines = history->getLines();
+    QVector<Character> cells;
+    for (int line = 0; line < histLines; ++line) {
+        const int length = history->getLineLen(line);
+        cells.resize(length);
+        if (length > 0)
+            history->getCells(line, 0, length, cells.data());
+        nowText.add(cells.constData(), length, history->isWrappedLine(line));
+    }
+    for (int y = 0; y < lines; ++y)
+        nowText.add(screenLines[y].constData(), int(screenLines[y].size()), lineProperties[y] & LINE_WRAPPED);
+
+    const int keep = rowsOnlySaved(savedText.take(), int(saved.size()), nowText.take());
+    if (keep <= 0)
+        return 0;
+
+    QVector<QVector<Character>> rows;
+    QVector<bool> wrapped;
+    rows.reserve(keep + histLines);
+    wrapped.reserve(keep + histLines);
+    if (savedColumns > 1 && savedColumns != columns) {
+        // Saved at another width: laid out at this one by the reflow a resize
+        // does. Left as they are, the next one would pad their wrapped rows to
+        // this width, putting blanks in the middle of their lines.
+        Screen laid(1, savedColumns);
+        laid.setScroll(history->getType(), false);
+        for (int i = 0; i < keep; ++i)  // the last a line of its own, as below
+            laid.appendHistoricalCells(saved[i].first, saved[i].second && i + 1 < keep);
+        laid.resizeImage(1, columns);
+        for (auto& row : laid.getHistoryRows(laid.getHistLines())) {
+            rows.append(std::move(row.first));
+            wrapped.append(row.second);
+        }
+    } else {
+        for (int i = 0; i < keep; ++i) {
+            rows.append(saved[i].first);
+            wrapped.append(saved[i].second);
+        }
+        wrapped.last() = false;     // history's first line is a line of its own
+    }
+    const int put = int(rows.size());
+    for (int line = 0; line < histLines; ++line) {
+        QVector<Character> row(history->getLineLen(line));
+        if (!row.isEmpty())
+            history->getCells(line, 0, int(row.size()), row.data());
+        rows.append(std::move(row));
+        wrapped.append(history->isWrappedLine(line));
+    }
+
+    // The rows go before all of history. Nothing held back from it waits on
+    // them, and its newest lines, which the repaint filter and a reprint
+    // compare new output with, stay as they were: unlike
+    // appendHistoricalCells(), this decides nothing held and leaves the
+    // filter as it is, so what follows is left out of history, or not, as it
+    // would have been without them. Over the buffer's size, the oldest of
+    // them go.
+    clearSelection();
+    const int dropped = history->replaceAllLines(rows, wrapped);
+    // Not an append: history's observers (remote clients' mirrors, the
+    // prompt tags) start over from it.
+    ++_histRebuiltCounter;
+    return qMax(0, put - dropped);
 }
 
 void Screen::setScroll(const HistoryType& t , bool copyPreviousScroll)

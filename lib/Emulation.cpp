@@ -191,6 +191,18 @@ bool Emulation::dropBlankPrimaryHistory()
     return true;
 }
 
+int Emulation::keepOlderHistory(const QVector<QPair<QVector<Character>, bool>>& saved, int savedColumns)
+{
+    if (!_screen[0])
+        return 0;
+    const int kept = _screen[0]->keepOlderHistory(saved, savedColumns);
+    if (kept > 0) {
+        notifyHistoryChangesIfAny();
+        bufferedUpdate();
+    }
+    return kept;
+}
+
 Screen* Emulation::primaryScreen() const
 {
     // _screen[0] is always the primary screen (see Emulation.h class layout).
@@ -307,6 +319,114 @@ void Emulation::clearHistory()
     // (and incompatible) baseline.
     notifyHistoryChangesIfAny();
 }
+// The SGR parameter(s) for `color`, foreground or background.
+static QByteArray sgrColor(const CharacterColor &color, bool foreground)
+{
+    // CharacterColor keeps its fields private: _colorSpace, _u, _v, _w, as
+    // four bytes in a row (Session.cpp's writeCharacterColor reads them so).
+    quint8 raw[4];
+    static_assert(sizeof(CharacterColor) == 4, "CharacterColor must be 4 bytes");
+    memcpy(raw, &color, 4);
+    switch (raw[0]) {
+    case COLOR_SPACE_SYSTEM:
+        return QByteArray::number((raw[2] ? (foreground ? 90 : 100) : (foreground ? 30 : 40)) + (raw[1] & 7));
+    case COLOR_SPACE_256:
+        return (foreground ? "38;5;" : "48;5;") + QByteArray::number(raw[1]);
+    case COLOR_SPACE_RGB:
+        return (foreground ? "38;2;" : "48;2;") + QByteArray::number(raw[1]) + ';' + QByteArray::number(raw[2])
+            + ';' + QByteArray::number(raw[3]);
+    default:
+        return foreground ? "39" : "49";
+    }
+}
+
+// The SGR sequence for `c`'s rendition and colors, from none.
+static QByteArray sgrPen(const Character &c)
+{
+    QByteArray out("\x1b[0");
+    if (c.rendition & RE_BOLD) out += ";1";
+    if (c.rendition & RE_FAINT) out += ";2";
+    if (c.rendition & RE_ITALIC) out += ";3";
+    if (c.rendition & RE_UNDERLINE) out += ";4";
+    if (c.rendition & RE_BLINK) out += ";5";
+    if (c.rendition & RE_REVERSE) out += ";7";
+    return out + ';' + sgrColor(c.foregroundColor, true) + ';' + sgrColor(c.backgroundColor, false) + 'm';
+}
+
+QByteArray Emulation::penAsBytes(const Character &c)
+{
+    return sgrPen(c);
+}
+
+// The bytes that draw `screen`'s rows, from its top left, each row's trailing
+// blanks of the default look left out.
+static void appendScreenBytes(QByteArray &out, const Screen *screen)
+{
+    const int rows = screen->getLines(), columns = screen->getColumns(), history = screen->getHistLines();
+    if (rows <= 0 || columns <= 0)
+        return;
+    const Character blank;
+    QVector<Character> line(columns);
+    for (int y = 0; y < rows; ++y) {
+        screen->getLineStart(line.data(), columns, history + y);
+        int end = columns;
+        while (end > 0 && line[end - 1].character == ' ' && line[end - 1].rendition == blank.rendition
+               && line[end - 1].foregroundColor == blank.foregroundColor
+               && line[end - 1].backgroundColor == blank.backgroundColor)
+            --end;
+        if (end == 0)
+            continue;
+        out += "\x1b[" + QByteArray::number(y + 1) + ";1H";
+        const Character *pen = nullptr;
+        for (int x = 0; x < end; ++x) {
+            const Character &c = line[x];
+            // The right half of a double-width character, which its left
+            // half's glyph already covers.
+            if (c.character == 0 && x > 0 && line[x - 1].character != 0)
+                continue;
+            if (!pen || c.rendition != pen->rendition || c.foregroundColor != pen->foregroundColor
+                || c.backgroundColor != pen->backgroundColor) {
+                out += sgrPen(c);
+                pen = &c;
+            }
+            if (c.rendition & RE_EXTENDED_CHAR) {
+                ushort length = 0;
+                const uint *chars = ExtendedCharTable::instance.lookupExtendedChar(c.character, length);
+                out += chars && length > 0 ? QString::fromUcs4(reinterpret_cast<const char32_t *>(chars), length).toUtf8()
+                                           : QByteArray(" ");
+            } else if (c.character == 0) {
+                out += ' ';
+            } else {
+                const char32_t code = static_cast<char32_t>(c.character);
+                out += QString::fromUcs4(&code, 1).toUtf8();
+            }
+        }
+        out += "\x1b[0m";
+    }
+}
+
+QByteArray Emulation::screenAsBytes() const
+{
+    QByteArray out("\x1b[0m");
+    appendScreenBytes(out, _screen[0]);
+    // The primary screen's cursor goes where it is before the switch, which
+    // keeps it to come back to.
+    appendScreenState(out, 0);
+    if (_currentScreen == _screen[1]) {
+        out += "\x1b[?1049h";
+        appendScreenBytes(out, _screen[1]);
+        appendScreenState(out, 1);
+    }
+    appendSharedState(out);
+    return out;
+}
+
+void Emulation::appendScreenState(QByteArray &out, int index) const
+{
+    out += "\x1b[" + QByteArray::number(_screen[index]->getCursorY() + 1) + ';'
+        + QByteArray::number(_screen[index]->getCursorX() + 1) + 'H';
+}
+
 void Emulation::setHistory(const HistoryType& t)
 {
   _screen[0]->setScroll(t);
@@ -538,6 +658,34 @@ void Emulation::currentScreenSnapshot(QVector<QString> &rows, int &cursorRow, in
     cursorCol = _currentScreen->getCursorX();
 }
 
+// A cell's text, as readableText() and styledScreen() read a row: an extended
+// character whole, nothing for the second half of a wide glyph, a space for a
+// cell nothing was written to.
+static void appendCellText(const Character &c, bool &previousWasWide, QString &line)
+{
+    if (c.rendition & RE_EXTENDED_CHAR) {
+        ushort length = 0;
+        const uint *points = ExtendedCharTable::instance.lookupExtendedChar(c.character, length);
+        if (points && length > 0) {
+            line.append(QString::fromUcs4(reinterpret_cast<const char32_t *>(points), length));
+            previousWasWide = konsole_wcwidth(static_cast<wchar_t>(points[0])) == 2;
+            return;
+        }
+    }
+    const wchar_t ch = c.character;
+    if (ch == 0) {
+        // The second half of a wide glyph is an empty cell, and so is a
+        // cell nothing was ever written to; only the second one is a space.
+        if (!previousWasWide)
+            line.append(QLatin1Char(' '));
+        previousWasWide = false;
+        return;
+    }
+    const char32_t point = static_cast<char32_t>(ch);
+    line.append(QString::fromUcs4(&point, 1));
+    previousWasWide = konsole_wcwidth(ch) == 2;
+}
+
 void Emulation::readableText(int historyLines, QStringList &lines, int &screenStart,
                              int &cursorRow, int &cursorCol) const
 {
@@ -649,27 +797,7 @@ void Emulation::readableText(int historyLines, QStringList &lines, int &screenSt
                 previousWasWide = false;
                 continue;
             }
-            if (c.rendition & RE_EXTENDED_CHAR) {
-                ushort length = 0;
-                const uint *points = ExtendedCharTable::instance.lookupExtendedChar(c.character, length);
-                if (points && length > 0) {
-                    line.append(QString::fromUcs4(reinterpret_cast<const char32_t *>(points), length));
-                    previousWasWide = konsole_wcwidth(static_cast<wchar_t>(points[0])) == 2;
-                    continue;
-                }
-            }
-            const wchar_t ch = c.character;
-            if (ch == 0) {
-                // The second half of a wide glyph is an empty cell, and so is a
-                // cell nothing was ever written to; only the second one is a space.
-                if (!previousWasWide)
-                    line.append(QLatin1Char(' '));
-                previousWasWide = false;
-                continue;
-            }
-            const char32_t point = static_cast<char32_t>(ch);
-            line.append(QString::fromUcs4(&point, 1));
-            previousWasWide = konsole_wcwidth(ch) == 2;
+            appendCellText(c, previousWasWide, line);
         }
         int end = line.size();
         while (end > 0 && line.at(end - 1) == QLatin1Char(' '))
@@ -681,6 +809,55 @@ void Emulation::readableText(int historyLines, QStringList &lines, int &screenSt
     screenStart = hist - first;
     cursorRow = _currentScreen->getCursorY();
     cursorCol = _currentScreen->getCursorX();
+}
+
+void Emulation::styledScreen(QStringList &lines, QStringList &styles, int &cursorRow,
+                             int &cursorIndex) const
+{
+    lines.clear();
+    styles.clear();
+    cursorRow = -1;
+    cursorIndex = -1;
+    if (!_currentScreen)
+        return;
+    const int screenLines = _currentScreen->getLines();
+    const int cols = _currentScreen->getColumns();
+    if (screenLines <= 0 || cols <= 0)
+        return;
+    const int hist = _currentScreen->getHistLines();
+    QVector<Character> buf(screenLines * cols);
+    _currentScreen->getImage(buf.data(), screenLines * cols, hist, hist + screenLines - 1);
+    const int cursorY = _currentScreen->getCursorY();
+    const int cursorX = _currentScreen->getCursorX();
+
+    // Decoded as readableText() decodes a row, each QChar given its cell's style.
+    lines.reserve(screenLines);
+    styles.reserve(screenLines);
+    for (int y = 0; y < screenLines; ++y) {
+        const Character *cell = buf.constData() + y * cols;
+        QString line, style;
+        line.reserve(cols);
+        style.reserve(cols);
+        bool previousWasWide = false;
+        for (int x = 0; x < cols; ++x) {
+            const Character &c = cell[x];
+            if (y == cursorY && x == cursorX)
+                cursorIndex = line.size();
+            const QChar mark(u'0' + ((c.rendition & RE_FAINT) ? 1 : 0) + ((c.rendition & RE_REVERSE) ? 2 : 0));
+            appendCellText(c, previousWasWide, line);
+            style.resize(line.size(), mark);
+        }
+        if (y == cursorY && cursorIndex < 0)
+            cursorIndex = line.size();
+        int end = line.size();
+        while (end > 0 && line.at(end - 1) == QLatin1Char(' '))
+            --end;
+        line.truncate(end);
+        style.truncate(end);
+        lines.append(line);
+        styles.append(style);
+    }
+    cursorRow = cursorY;
 }
 
 void Emulation::showBulk()

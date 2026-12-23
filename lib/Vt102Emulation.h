@@ -108,6 +108,8 @@ protected:
   // reimplemented from Emulation
   void setMode(int mode) override;
   void resetMode(int mode) override;
+  void appendScreenState(QByteArray &out, int index) const override;
+  void appendSharedState(QByteArray &out) const override;
   void receiveChar(wchar_t cc) override;
 
 private slots:
@@ -210,6 +212,8 @@ private:
   QTimer* _titleUpdateTimer;
 
   bool _reportFocusEvents;
+  // The last DECSCUSR's parameter, for screenAsBytes(); -1 for none yet.
+  int _cursorStyle = -1;
 
   QStringEncoder _toUtf8;
 };

@@ -45,7 +45,7 @@ static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
     CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE | CAP2_PROMPT_SOURCE |
-    CAP2_TAB_LINK;
+    CAP2_TAB_LINK | CAP2_CLEAR_HISTORY;
 
 // The TLV_CAPS2 word of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B vlen][version][TLV items]
@@ -1876,6 +1876,19 @@ void DaemonClient::sendAuthoritativeScrollbackPush(const QByteArray &uuid,
     _sendRawMessage(MSG_PUSH_SCROLLBACK_AUTH,
                     reinterpret_cast<const uint8_t *>(payload.constData()),
                     static_cast<uint32_t>(payload.size()));
+}
+
+bool DaemonClient::sendClearHistory(const QByteArray &uuid, uint64_t drawn, const QByteArray &screen)
+{
+    if (!isConnected() || !(_capabilities2 & CAP2_CLEAR_HISTORY)) return false;
+    if (uuid.size() != static_cast<int>(SESSION_ID_LEN)) return false;
+    QByteArray payload(CLEAR_HISTORY_HEADER_LEN, Qt::Uninitialized);
+    memcpy(payload.data(), uuid.constData(), SESSION_ID_LEN);
+    write_u64_le(reinterpret_cast<uint8_t *>(payload.data()) + SESSION_ID_LEN, drawn);
+    payload += screen;
+    _sendRawMessage(MSG_CLEAR_HISTORY, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
 }
 
 void DaemonClient::sendActiveScreenSeed(const QByteArray &data)

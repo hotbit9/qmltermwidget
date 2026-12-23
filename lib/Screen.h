@@ -321,6 +321,13 @@ public:
     int  getCursorX() const;
     /** Returns the line which the cursor is positioned on. */
     int  getCursorY() const;
+    /**
+     * The pen characters are written with now; and the pen saveCursor()
+     * kept, with the cursor's place it kept in @p column and @p line: as a
+     * Character of that rendition and colors.
+     */
+    Character pen() const;
+    Character savedPen(int &column, int &line) const;
 
     /** Clear the entire screen and move the cursor to the home position.
      * Equivalent to calling clearEntireScreen() followed by home().
@@ -455,6 +462,20 @@ public:
      * configuring history before invoking).
      */
     void appendHistoricalCells(const QVector<Character> &cells, bool wrapped);
+
+    /**
+     * Put before history the rows of @p saved -- a copy of this session's
+     * history kept from an earlier run of the app (.enc on disk) -- that are
+     * older than anything history and the screen hold now: the rows of
+     * @p saved whose text is there as well are left out, so a replay that
+     * begins later than the copy does keeps both, each line once. Lines are
+     * compared by their text alone, across the rows they wrap over, so a
+     * different width in between does not matter. The rows put in are laid
+     * out at this screen's width from @p savedColumns, the width they were
+     * saved at, as a resize would. Returns the number of rows put in; 0 leaves
+     * history as it was.
+     */
+    int keepOlderHistory(const QVector<QPair<QVector<Character>, bool>> &saved, int savedColumns);
 
     /**
      * When true, scrollUp() will NOT push the top screen line into the

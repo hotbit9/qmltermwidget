@@ -30,6 +30,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <utility>
 
 #include "Screen.h"
 #include "konsole_wcwidth.h"
@@ -397,6 +398,9 @@ void Session::_connectPtySignals()
             // Always clear: idempotent if we never set it (case (a) above).
             if (_emulation)
                 _emulation->setSuppressPrimaryHistoryGrowth(false);
+            // The rows of a saved .enc older than the replay go before it,
+            // now that all of the replay is in (keepOlderScrollback()).
+            putOlderScrollback();
         });
 
         // After daemon replay finishes, reassert cursor visibility so TUI
@@ -1508,6 +1512,24 @@ void Session::clearHistory()
     _emulation->clearHistory();
 }
 
+bool Session::canClearHistory() const
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    return !ppty || ppty->canClearHistory();
+}
+
+bool Session::clearHistoryKeepingScreen()
+{
+    auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
+    if (ppty && !ppty->clearHistory(_emulation->screenAsBytes()))
+        return false;
+    // Rows of the saved history still waiting for the replay's end
+    // (keepOlderScrollback) would bring the history back.
+    _olderScrollback.clear();
+    _emulation->clearHistory();
+    return true;
+}
+
 QStringList Session::arguments() const
 {
     return _arguments;
@@ -1968,7 +1990,7 @@ void Session::feedScrollback(const QByteArray &data, int rows, int cols)
     // Cell-format dispatch: a magic prefix means the .enc carries pre-rendered
     // history rows, not raw VT bytes. Restore them directly into HistoryScroll
     // so they don't get re-parsed (and re-duplicated) by the fresh emulator.
-    // See feedRenderedScrollback() for the parser.
+    // See readRenderedRows() for the parser.
     if (data.size() >= kCellsMagicLen
         && std::memcmp(data.constData(), kCellsMagic, kCellsMagicLen) == 0) {
         // Set geometry first so HistoryScroll cell widths align with the cells
@@ -2603,29 +2625,12 @@ QByteArray Session::captureRenderedScrollbackForPersist() const
     return out;
 }
 
-void Session::feedRenderedScrollback(const QByteArray &cellPayload)
+// Reads the rows of a captureRenderedScrollback() payload (no magic prefix),
+// handing each to `row` as (cells, wrapped); stops at the first row cut short.
+// Returns the width the rows were captured at. At least 6 bytes.
+template <typename RowFn>
+static uint16_t readRenderedRows(const QByteArray &cellPayload, RowFn &&row)
 {
-    if (!_emulation)
-        return;
-    if (cellPayload.size() < 6) {
-        qWarning() << "Session::feedRenderedScrollback: payload too short ("
-                   << cellPayload.size() << ")";
-        return;
-    }
-
-    Screen *screen = nullptr;
-    for (TerminalDisplay *view : _views) {
-        ScreenWindow *window = view ? view->screenWindow() : nullptr;
-        if (window && window->screen()) {
-            screen = window->screen();
-            break;
-        }
-    }
-    if (!screen) {
-        qWarning() << "Session::feedRenderedScrollback: no Screen available";
-        return;
-    }
-
     const uint8_t *p = reinterpret_cast<const uint8_t *>(cellPayload.constData());
     const qsizetype total = cellPayload.size();
 
@@ -2633,12 +2638,9 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
     const uint16_t capturedCols = read_u16_le(p + 4);
     qsizetype offset = 6;
 
-    int restoredRows = 0;
-    int restoredCells = 0;
-
     for (uint32_t r = 0; r < rowCount; ++r) {
         if (offset + 3 > total) {
-            qWarning() << "Session::feedRenderedScrollback: truncated row header at row" << r;
+            qWarning() << "readRenderedRows: truncated row header at row" << r;
             break;
         }
         const uint16_t cellCount = read_u16_le(p + offset);
@@ -2653,7 +2655,7 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
         for (uint16_t c = 0; c < cellCount; ++c) {
             // Min cell footprint: 4 (codepoint) + 1 (attrs) + 1 (wide) + 1 + 1 = 8B
             if (offset + 8 > total) {
-                qWarning() << "Session::feedRenderedScrollback: truncated cell on row" << r;
+                qWarning() << "readRenderedRows: truncated cell on row" << r;
                 truncated = true;
                 break;
             }
@@ -2693,7 +2695,7 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
                 break;
             }
             default:
-                qWarning() << "Session::feedRenderedScrollback: unknown fg kind" << fgKind;
+                qWarning() << "readRenderedRows: unknown fg kind" << fgKind;
                 truncated = true;
                 break;
             }
@@ -2729,7 +2731,7 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
                 break;
             }
             default:
-                qWarning() << "Session::feedRenderedScrollback: unknown bg kind" << bgKind;
+                qWarning() << "readRenderedRows: unknown bg kind" << bgKind;
                 truncated = true;
                 break;
             }
@@ -2754,15 +2756,48 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
 
             const quint16 ch = static_cast<quint16>(codepoint <= 0xFFFF ? codepoint : '?');
             cells.append(Character(ch, fg, bg, rend));
-            ++restoredCells;
         }
 
         if (truncated)
             break;
 
-        screen->appendHistoricalCells(cells, wrapped);
-        ++restoredRows;
+        row(cells, wrapped);
     }
+
+    return capturedCols;
+}
+
+void Session::feedRenderedScrollback(const QByteArray &cellPayload)
+{
+    if (!_emulation)
+        return;
+    if (cellPayload.size() < 6) {
+        qWarning() << "Session::feedRenderedScrollback: payload too short ("
+                   << cellPayload.size() << ")";
+        return;
+    }
+
+    Screen *screen = nullptr;
+    for (TerminalDisplay *view : _views) {
+        ScreenWindow *window = view ? view->screenWindow() : nullptr;
+        if (window && window->screen()) {
+            screen = window->screen();
+            break;
+        }
+    }
+    if (!screen) {
+        qWarning() << "Session::feedRenderedScrollback: no Screen available";
+        return;
+    }
+
+    int restoredRows = 0;
+    int restoredCells = 0;
+    const uint16_t capturedCols = readRenderedRows(
+        cellPayload, [&](const QVector<Character> &cells, bool wrapped) {
+            screen->appendHistoricalCells(cells, wrapped);
+            ++restoredRows;
+            restoredCells += int(cells.size());
+        });
 
     qWarning() << "Session::feedRenderedScrollback: restored"
                << restoredRows << "rows /" << restoredCells
@@ -2777,6 +2812,30 @@ void Session::feedRenderedScrollback(const QByteArray &cellPayload)
         if (window)
             window->notifyOutputChanged();
     }
+}
+
+void Session::keepOlderScrollback(const QByteArray &data)
+{
+    // Only cell rows can be laid against the replay's: a legacy byte .enc
+    // is left out.
+    if (data.size() < kCellsMagicLen + 6
+        || memcmp(data.constData(), kCellsMagic, kCellsMagicLen) != 0)
+        return;
+    _olderScrollback = data.mid(kCellsMagicLen);
+    if (!_isReplayingScrollback())
+        putOlderScrollback();
+}
+
+void Session::putOlderScrollback()
+{
+    if (_olderScrollback.isEmpty() || !_emulation)
+        return;
+    const QByteArray payload = std::exchange(_olderScrollback, QByteArray());
+    QVector<QPair<QVector<Character>, bool>> rows;
+    const int savedColumns = readRenderedRows(payload, [&rows](const QVector<Character> &cells, bool wrapped) {
+        rows.append(qMakePair(cells, wrapped));
+    });
+    _emulation->keepOlderHistory(rows, savedColumns);
 }
 
 bool Session::scrollbackDirty() const

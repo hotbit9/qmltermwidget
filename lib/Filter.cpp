@@ -463,9 +463,7 @@ UrlFilter::HotSpot::UrlType UrlFilter::HotSpot::urlType() const
 
 void UrlFilter::HotSpot::activate(const QString& actionName)
 {
-    QString url = UrlFilter::trimUrlBoundary(capturedTexts().constFirst());
-
-    const UrlType kind = urlType();
+    const QString url = UrlFilter::trimUrlBoundary(capturedTexts().constFirst());
 
     if ( actionName == QLatin1String("copy-action") )
     {
@@ -474,23 +472,45 @@ void UrlFilter::HotSpot::activate(const QString& actionName)
     }
 
     if ( actionName.isEmpty() || actionName == QLatin1String("open-action") || actionName == QLatin1String("click-action") )
-    {
-        if ( kind == StandardUrl )
-        {
-            // if the URL path does not include the protocol ( eg. "www.kde.org" ) then
-            // prepend http:// ( eg. "www.kde.org" --> "http://www.kde.org" )
-            if (!url.contains(QLatin1String("://")))
-            {
-                url.prepend(QLatin1String("http://"));
-            }
-        }
-        else if ( kind == Email )
-        {
-            url.prepend(QLatin1String("mailto:"));
-        }
+        _urlObject->emitActivated(UrlFilter::urlToOpen(url), actionName != QLatin1String("click-action"));
+}
 
-        _urlObject->emitActivated(QUrl(url, QUrl::StrictMode), actionName != QLatin1String("click-action"));
+QUrl UrlFilter::urlToOpen(const QString& url)
+{
+    QString text = url;
+    if ( FullUrlRegExp.match(text).hasMatch() )
+    {
+        // if the URL path does not include the protocol ( eg. "www.kde.org" ) then
+        // prepend http:// ( eg. "www.kde.org" --> "http://www.kde.org" )
+        if (!text.contains(QLatin1String("://")))
+            text.prepend(QLatin1String("http://"));
     }
+    else if ( EmailAddressRegExp.match(text).hasMatch() )
+    {
+        text.prepend(QLatin1String("mailto:"));
+    }
+    return QUrl(text, QUrl::StrictMode);
+}
+
+QString UrlFilter::urlAt(const QString& line, int column, int* start, int* end)
+{
+    // As RegExpFilter::process() goes through a line: each match from where
+    // the last one ended.
+    QRegularExpressionMatch match = CompleteUrlRegExp.match(line);
+    while (match.hasMatch() && match.capturedLength() > 0 && match.capturedStart() <= column) {
+        if (column < match.capturedEnd()) {
+            const QString url = trimUrlBoundary(match.captured());
+            if (url.isEmpty())
+                return QString();
+            if (start)
+                *start = match.capturedStart();
+            if (end)
+                *end = match.capturedStart() + url.length();
+            return url;
+        }
+        match = CompleteUrlRegExp.match(line, match.capturedEnd());
+    }
+    return QString();
 }
 
 // Note:  Altering these regular expressions can have a major effect on the performance of the filters

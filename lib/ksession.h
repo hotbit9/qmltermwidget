@@ -23,6 +23,7 @@
 #ifndef KSESSION_H
 #define KSESSION_H
 
+#include <QElapsedTimer>
 #include <QObject>
 #include <QStringList>
 #include <QSet>
@@ -330,11 +331,11 @@ public:
      * QML alongside sendAutoAnswerPolicy(). When enabled, a scan of the
      * emulator's rendered VISIBLE grid recognizes a live Claude permission box
      * and, on its once-only yes (pointer on option 1, no persistent-grant
-     * token), INJECTS the answer "1" down THIS session's own PTY via the same
+     * token), INJECTS the answer, Enter, down THIS session's own PTY via the same
      * input path a user keystroke takes — once per box (fnv1a latch, re-armed
      * when the box leaves the screen), and again on each recheck that finds it
-     * still waiting (aaRecheckSoon). The other AIs' prompts are answered with
-     * Enter. Gated on the tab's foreground program (an AI, or a remote login)
+     * still waiting (aaRecheckSoon). The other AIs' prompts are answered the
+     * same way. Gated on the tab's foreground program (an AI, or a remote login)
      * and on the phrases the person has on; see runAutoAnswerScan. Disabling
      * immediately stops any further injection (disconnects the trigger, clears
      * the latch). Independent of the daemon push above (works on the local
@@ -426,6 +427,68 @@ public:
     Q_INVOKABLE QString getRecentPlainText(int maxLines = 200) const;
 
     /**
+     * The visible screen with the styles of its characters and the cursor
+     * (Emulation::styledScreen()), for reading the draft in an AI tool's input
+     * box: { lines, styles, cursorRow, cursorIndex }. Empty without a session.
+     */
+    Q_INVOKABLE QVariantMap styledScreen() const;
+
+    /**
+     * Whether a question of the program in front waits for an answer, a list
+     * of options it asks to choose from, as question_on_screen() reads one
+     * (shared/prompt_block.h): at the cursor, or over the key hints it is on,
+     * or the screen's last list with its key hints under it and nothing more
+     * after them but the screen's own rows. Also a menu the program shows
+     * with no numbers (its /model), a row pointed at over key hints that name
+     * the arrow keys, Return and Escape at the screen's end. For one that
+     * must keep its keys out of it.
+     */
+    Q_INVOKABLE bool questionOnScreen();
+
+    /**
+     * The question questionOnScreen() finds, as a person is shown it to
+     * answer it. {} for none, or { closed: n } for n questions Codex keeps
+     * closed while it works on ("? 1 question / ⇧← to answer"), which take
+     * no keys until opened. { asked: true } alone for one whose options can't
+     * be listed (find_prompt gives none); else also `options` ([{ label,
+     * number, title, note, checked }]: `label` as find_prompt reads it, which
+     * tells the options apart, the rest as shown; `checked` only for a box to
+     * tick), `pointed` (the index of the option the pointer is on),
+     * `numbered`, `text` (what the program shows over the list) and `hints`
+     * (the rows under it: its key hints). { asked: true, menu: true } for a
+     * menu with no numbers, answered in the terminal.
+     */
+    Q_INVOKABLE QVariantMap questionAsked();
+
+    /// questionOnScreen() and questionAsked() of a screen given as its rows,
+    /// the cursor on row `cursorRow` (-1 for none): what they read, apart
+    /// from where it is read from.
+    static bool questionOnScreenIn(const QStringList &rows, int cursorRow);
+    static QVariantMap questionAskedIn(const QStringList &rows, int cursorRow);
+
+    /**
+     * The key Up (or Down) sends here as the program in front asked for it
+     * (cursor keys in application mode or not): for one moving a question's
+     * pointer as a person's arrow keys would.
+     */
+    Q_INVOKABLE QString arrowKey(bool up) const;
+
+    /**
+     * Keys that answer the question questionAsked() read, as a person's are
+     * sent, for one answering it from elsewhere (Chat View's question card).
+     * Refused (false) while the auto-answer's last key went less than
+     * kQuestionKeysHoldMs ago: the question read may be the one it has just
+     * answered, not redrawn yet. Once sent, they keep the auto-answer from
+     * this tab for as long, from the last of them: its Enter could take the
+     * option the pointer is moving through, or reach what comes after the
+     * question answered.
+     */
+    Q_INVOKABLE bool sendQuestionKeys(const QString &keys);
+    /// Longer than a program takes to draw what follows an answer, over ssh
+    /// too, and short enough that a box shown after it is still answered soon.
+    static constexpr int kQuestionKeysHoldMs = 3000;
+
+    /**
      * Builds a transcript fingerprint from the rendered conversation and sends
      * it to the daemon as MSG_TRANSCRIPT_FINGERPRINT for this session. Invoked
      * by the app in response to the daemon's transcriptFingerprintRequested
@@ -456,6 +519,18 @@ public:
      * @param cols Terminal width at time of capture.
      */
     Q_INVOKABLE void feedScrollback(const QByteArray &data, int rows, int cols);
+
+    /**
+     * After attachToSession() succeeded: puts before the daemon's replay the
+     * rows of the pane's saved .enc that the replay does not hold
+     * (Session::keepOlderScrollback()).
+     * @param data The decrypted .enc, as captureRenderedScrollbackForPersist() made it.
+     */
+    Q_INVOKABLE void keepOlderScrollback(const QByteArray &data);
+
+    /** Clear History (Session::canClearHistory(), clearHistoryKeepingScreen()). */
+    Q_INVOKABLE bool canClearHistory() const;
+    Q_INVOKABLE bool clearHistoryKeepingScreen();
 
     /**
      * The emulator's screen size: the geometry rendered scrollback is captured
@@ -628,10 +703,11 @@ private slots:
     void onStateChanged(int state);
 
     // Debounced scan of the emulator's rendered visible grid for a live Claude
-    // permission box; on a bare-"Yes" match it injects "1" once per box. Runs
-    // AA_SETTLE after output goes quiet. In a tab running one of the other AI
-    // programs it hands over to runAutoAnswerPromptScan instead; in a remote
-    // login (ssh) it does so when no box matched.
+    // permission box; on a bare-"Yes" match it injects Enter once per box, when
+    // the box has been up for kAutoAnswerFirstMs. Runs on every screen update.
+    // In a tab running one of the other AI programs it hands over to
+    // runAutoAnswerPromptScan instead; in a remote login (ssh) it does so when
+    // no box matched.
     void runAutoAnswerScan();
 
 private:
@@ -678,8 +754,10 @@ private:
     QString _initialWorkingDirectory;
     QString m_shellProgram;
     QStringList m_shellArgs;
-    Konsole::Session *m_session;
+    // Declared before m_session: members are set in the order they are declared,
+    // and the constructor sets m_session from createSession(), which reads this.
     bool _persistentSession = false;
+    Konsole::Session *m_session;
 
     // --- App-side auto-answer permission-prompt detection + injection (Phase 2) ---
     bool m_autoAnswerEnabled = false;
@@ -707,7 +785,7 @@ private:
     QMetaObject::Connection m_autoAnswerConn;   // emulation outputChanged -> scan
     quint32 m_aaLatchHash = 0;                  // per-box one-shot latch key (gates injection)
     bool m_aaLatchActive = false;
-    /// Whether the latch above was set by a "1" for Claude Code running in this
+    /// Whether the latch above was set by an answer to Claude Code running in this
     /// tab, not over a remote login. Only such a latch is also let go between
     /// scans, by m_autoAnswerBlockConn. Read only while m_aaLatchActive is set.
     bool m_aaLatchLocal = false;
@@ -715,7 +793,7 @@ private:
     /// The prompt path's one-shot latch: the option lines of the prompt last
     /// answered, as read. Empty while no prompt has been answered.
     QString m_aaLatchSignature;
-    /// Whether m_aaLatchSignature was saved by a Claude Code box's "1" in a
+    /// Whether m_aaLatchSignature was saved by a Claude Code box's answer in a
     /// remote login, rather than by the prompt path's Enter. A box's answer
     /// keeps the prompt path from answering the same prompt again; boxes after
     /// it are told apart by m_aaLatchHash, which reads their command too.
@@ -723,6 +801,13 @@ private:
     /// How many times a scan has looked again because the foreground program
     /// was not yet known to be an AI; see runAutoAnswerScan. Reset by output.
     int m_aaFgRetries = 0;
+    /// Since when a Claude Code box not answered yet has been on screen with the
+    /// cursor at it, which box (its regionHash), and the timer that looks again
+    /// once it has been there for Konsole::kAutoAnswerFirstMs. Not valid while
+    /// there is none.
+    QElapsedTimer m_aaBoxSeen;
+    quint32 m_aaBoxSeenHash = 0;
+    QTimer *m_aaFirstTimer = nullptr;
     /// An answer sent as a prompt is drawn can be lost, and the prompt then
     /// waits on a quiet screen with no output to start a scan: after every
     /// answer a scan is started again, and one finding the prompt answered
@@ -734,6 +819,15 @@ private:
     int m_aaSent = 0;
     /// Starts that scan Konsole::autoAnswerRecheckDelayMs(m_aaSent) from now.
     void aaRecheckSoon();
+    /// Every key the auto-answer sends, the trust answer's too: when the last
+    /// went (m_aaKeyAt) is what sendQuestionKeys() waits out.
+    void aaSendKeys(const QString &keys);
+    QElapsedTimer m_aaKeyAt;
+    /// When the last key of sendQuestionKeys() went, and the timer that scans
+    /// once the hold it puts on the auto-answer is over: a box that waited
+    /// through it gets no output to start a scan.
+    QElapsedTimer m_questionKeysAt;
+    QTimer *m_questionKeysTimer = nullptr;
 
     /// The Trigger Phrases path for the AI programs other than Claude Code:
     /// the question on screen is found as the daemon finds one, and an armed

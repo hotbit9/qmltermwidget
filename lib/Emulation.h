@@ -34,6 +34,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <QStringDecoder>
+#include <QPair>
 #include <QVector>
 
 #include "KeyboardTranslator.h"
@@ -41,6 +42,7 @@
 namespace Konsole
 {
 
+class Character;
 class HistoryType;
 class Screen;
 class ScreenWindow;
@@ -194,6 +196,17 @@ public:
                     int &cursorRow, int &cursorCol) const;
 
   /**
+   * The visible screen as readableText() decodes it, but with nothing left
+   * out, and with the styles of each row beside it: @p styles holds one QChar
+   * for each QChar of its row, '0' plus 1 for faint (SGR 2) and 2 for reverse.
+   * For reading the draft in an AI tool's input box, where a placeholder or a
+   * suggestion is faint and the typed text is not. @p cursorIndex is the
+   * cursor's place in its row's text, not its cell: past the row's end where
+   * the cursor stands after its last character.
+   */
+  void styledScreen(QStringList &lines, QStringList &styles, int &cursorRow, int &cursorIndex) const;
+
+  /**
    * Returns the total number of lines, including those stored in the history.
    */
   int lineCount() const;
@@ -211,6 +224,14 @@ public:
   const HistoryType& history() const;
   /** Clears the history scroll. */
   void clearHistory();
+  /**
+   * The bytes that bring a new emulator of the same size to the state of this
+   * one, history aside: the primary screen, then the alternate one when it is
+   * shown, each cell's text, colors and style, each screen's modes and
+   * cursor, and the modes the program set (appendScreenState(),
+   * appendSharedState()). What a session's replay holds after Clear History.
+   */
+  QByteArray screenAsBytes() const;
 
   /**
    * Copies the output history from @p startLine to @p endLine
@@ -316,6 +337,14 @@ public:
    * such lines as it is laid out, when it is very small or narrow for a moment.
    */
   bool dropBlankPrimaryHistory();
+
+  /**
+   * Put before the primary screen's history the rows of @p saved, a copy of
+   * it kept from an earlier run at @p savedColumns, that it does not hold
+   * (Screen::keepOlderHistory()), and tell the history observers and views.
+   * Returns the number of rows put in.
+   */
+  int keepOlderHistory(const QVector<QPair<QVector<Character>, bool>>& saved, int savedColumns);
 
   /**
    * The **primary** screen (_screen[0]) -- the one that owns the session's
@@ -596,6 +625,17 @@ signals:
 protected:
   virtual void setMode(int mode) = 0;
   virtual void resetMode(int mode) = 0;
+
+  /**
+   * For screenAsBytes(): after the rows of screen @p index (0 primary,
+   * 1 alternate), drawn while it is the one shown, the bytes for its own
+   * state; at least its cursor's place.
+   */
+  virtual void appendScreenState(QByteArray &out, int index) const;
+  /** For screenAsBytes(): last, the bytes for the state both screens share. */
+  virtual void appendSharedState(QByteArray &) const {}
+  /** The SGR sequence that sets the rendition and colors of @p c, from none. */
+  static QByteArray penAsBytes(const Character &c);
 
   /**
    * Processes an incoming character.  See receiveData()

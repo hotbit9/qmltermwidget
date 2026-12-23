@@ -526,6 +526,7 @@ void PersistentPty::_sendTermiosIfAttached()
 void PersistentPty::handleCreateOk(const QByteArray &uuid, qint64 createdAt)
 {
     _sessionId = uuid;
+    _outputSinceAttach = 0;
     if (createdAt > 0)
         _createdAt = createdAt;
     // A new session: no prompt in it yet, whatever the one before had.
@@ -542,6 +543,7 @@ void PersistentPty::handleCreateOk(const QByteArray &uuid, qint64 createdAt)
 
 void PersistentPty::handleAttachOk(uint16_t rows, uint16_t cols, qint64 createdAt)
 {
+    _outputSinceAttach = 0;
     _attachedLines = rows;
     _attachedCols = cols;
     // The daemon's list for this session follows, from one that keeps it; drop
@@ -631,6 +633,23 @@ void PersistentPty::handleReplayEnd()
     emit replayEnded();
 }
 
+bool PersistentPty::canClearHistory() const
+{
+    DaemonClient *client = DaemonClient::instance();
+    return !_sessionId.isEmpty() && client->isConnected()
+        && (client->negotiatedCapabilities2() & CAP2_CLEAR_HISTORY);
+}
+
+bool PersistentPty::clearHistory(const QByteArray &screen)
+{
+    if (!canClearHistory() || !DaemonClient::instance()->sendClearHistory(_sessionId, _outputSinceAttach, screen))
+        return false;
+    _scrollbackRing->clear();
+    _scrollbackRing->write(reinterpret_cast<const uint8_t *>(screen.constData()), static_cast<size_t>(screen.size()));
+    _scrollbackDirty = true;
+    return true;
+}
+
 void PersistentPty::handleCursorVisibility(bool visible)
 {
     emit cursorVisibilityFromDaemon(visible);
@@ -671,8 +690,10 @@ void PersistentPty::handleOutput(const char *data, int len)
     // what we kept locally. Each push stamps this value into the wire-format
     // applies_after_output_seq slot so the client can hold the push until its own
     // bytes-drained counter reaches that mark (drain-before-apply barrier).
-    if (len > 0)
+    if (len > 0) {
         _outputBytesProcessed += static_cast<uint64_t>(len);
+        _outputSinceAttach += static_cast<uint64_t>(len);
+    }
 
     // When a remote client owns the PTY size, the PTY may be wider than
     // the Mac emulator. Shells like zsh send PROMPT_SP: $COLUMNS spaces

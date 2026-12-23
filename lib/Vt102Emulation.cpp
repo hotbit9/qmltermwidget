@@ -719,13 +719,13 @@ void Vt102Emulation::processToken(int token, wchar_t p, int q)
     case TY_CSI_PS('x',   0) :      reportTerminalParms  (         2); break; //VT100
     case TY_CSI_PS('x',   1) :      reportTerminalParms  (         3); break; //VT100
 
-    case TY_CSI_PS_SP('q',   0) : /* fall through */
-    case TY_CSI_PS_SP('q',   1) : emit cursorChanged(KeyboardCursorShape::BlockCursor,     true ); break;
-    case TY_CSI_PS_SP('q',   2) : emit cursorChanged(KeyboardCursorShape::BlockCursor,     false); break;
-    case TY_CSI_PS_SP('q',   3) : emit cursorChanged(KeyboardCursorShape::UnderlineCursor, true ); break;
-    case TY_CSI_PS_SP('q',   4) : emit cursorChanged(KeyboardCursorShape::UnderlineCursor, false); break;
-    case TY_CSI_PS_SP('q',   5) : emit cursorChanged(KeyboardCursorShape::IBeamCursor,     true ); break;
-    case TY_CSI_PS_SP('q',   6) : emit cursorChanged(KeyboardCursorShape::IBeamCursor,     false); break;
+    case TY_CSI_PS_SP('q',   0) : _cursorStyle = 0; emit cursorChanged(KeyboardCursorShape::BlockCursor,     true ); break;
+    case TY_CSI_PS_SP('q',   1) : _cursorStyle = 1; emit cursorChanged(KeyboardCursorShape::BlockCursor,     true ); break;
+    case TY_CSI_PS_SP('q',   2) : _cursorStyle = 2; emit cursorChanged(KeyboardCursorShape::BlockCursor,     false); break;
+    case TY_CSI_PS_SP('q',   3) : _cursorStyle = 3; emit cursorChanged(KeyboardCursorShape::UnderlineCursor, true ); break;
+    case TY_CSI_PS_SP('q',   4) : _cursorStyle = 4; emit cursorChanged(KeyboardCursorShape::UnderlineCursor, false); break;
+    case TY_CSI_PS_SP('q',   5) : _cursorStyle = 5; emit cursorChanged(KeyboardCursorShape::IBeamCursor,     true ); break;
+    case TY_CSI_PS_SP('q',   6) : _cursorStyle = 6; emit cursorChanged(KeyboardCursorShape::IBeamCursor,     false); break;
 
     case TY_CSI_PN('@'      ) : _currentScreen->insertChars          (p         ); break;
     case TY_CSI_PN('A'      ) : _currentScreen->cursorUp             (p         ); break; //VT100
@@ -1450,6 +1450,66 @@ void Vt102Emulation::setMode(int m)
     _screen[0]->setMode(m);
     _screen[1]->setMode(m);
   }
+}
+
+// After its rows: with the primary's, what both screens share, the character
+// sets designated and the scroll region; the screen's own modes; the cursor
+// and pen it saved (DECSC), and those it has; and the character set it has
+// shifted to. Those modes home the cursor or leave it, so its place comes
+// after them, from the region's top in origin mode. A set designated while
+// the alternate screen is not shown yet leaves it drawing its rows as they
+// are. The primary screen under the alternate one has only the cursor and pen
+// it saved as the alternate one was shown, which the switch saves again.
+void Vt102Emulation::appendScreenState(QByteArray &out, int index) const
+{
+  const Screen *screen = _screen[index];
+  const int top = screen->topMargin(), bottom = screen->bottomMargin();
+  if (index == 0) {
+    static const char designators[4] = {'(', ')', '*', '+'};
+    for (int n = 0; n < 4; n++)
+      if (_charset[0].charset[n] != 'B')
+        out += QByteArray("\x1b") + designators[n] + _charset[0].charset[n];
+    if (top != 0 || bottom != screen->getLines() - 1)
+      out += "\x1b[" + QByteArray::number(top + 1) + ';' + QByteArray::number(bottom + 1) + 'r';
+  }
+  if (!screen->getMode(MODE_Wrap)) out += "\x1b[?7l";
+  if (screen->getMode(MODE_Insert)) out += "\x1b[4h";
+  if (screen->getMode(MODE_Screen)) out += "\x1b[?5h";
+  int savedColumn = 0, savedLine = 0;
+  const Character savedPen = screen->savedPen(savedColumn, savedLine);
+  out += "\x1b[" + QByteArray::number(savedLine + 1) + ';' + QByteArray::number(savedColumn + 1) + 'H'
+      + penAsBytes(savedPen);
+  if (index == 1 || _currentScreen == _screen[0]) {
+    out += "\x1b" "7";
+    const bool origin = screen->getMode(MODE_Origin);
+    if (origin) out += "\x1b[?6h";
+    out += "\x1b[" + QByteArray::number(screen->getCursorY() - (origin ? top : 0) + 1) + ';'
+        + QByteArray::number(screen->getCursorX() + 1) + 'H' + penAsBytes(screen->pen());
+  }
+  static const char shifts[4][3] = {"\x0f", "\x0e", "\x1bn", "\x1bo"};
+  if (_charset[index].cu_cs != 0) out += shifts[_charset[index].cu_cs & 3];
+}
+
+// Last, the modes the program set, which change nothing drawn. DECCOLM is
+// left out, as the session's size is the view's.
+void Vt102Emulation::appendSharedState(QByteArray &out) const
+{
+  const bool *mode = _currentModes.mode;
+  if (mode[MODE_AppCuKeys]) out += "\x1b[?1h";
+  if (mode[MODE_AppKeyPad]) out += "\x1b=";
+  static const struct { int mode; const char *number; } privateModes[] = {
+    {MODE_Mouse1000, "1000"}, {MODE_Mouse1002, "1002"}, {MODE_Mouse1003, "1003"},
+    {MODE_Mouse1005, "1005"}, {MODE_Mouse1006, "1006"}, {MODE_Mouse1015, "1015"},
+    {MODE_BracketedPaste, "2004"}, {MODE_Allow132Columns, "40"},
+  };
+  for (const auto &m : privateModes)
+    if (mode[m.mode]) out += QByteArray("\x1b[?") + m.number + 'h';
+  if (_reportFocusEvents) out += "\x1b[?1004h";
+  if (_currentScreen->getMode(MODE_NewLine)) out += "\x1b[20h";
+  if (!_currentScreen->getMode(MODE_Cursor)) out += "\x1b[?25l";
+  if (_cursorStyle >= 0) out += "\x1b[" + QByteArray::number(_cursorStyle) + " q";
+  // VT52 parses what follows otherwise: nothing may come after it.
+  if (!mode[MODE_Ansi]) out += "\x1b[?2l";
 }
 
 void Vt102Emulation::resetMode(int m)

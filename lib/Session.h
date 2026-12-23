@@ -220,6 +220,17 @@ public:
     void clearHistory();
 
     /**
+     * Clear History: the lines above the screen go, here and in the daemon's
+     * copy, which an attach or a relaunch replays; the screen stays as it is
+     * and the program goes on. canClearHistory() is whether every copy can be
+     * cleared now: none is kept apart from this one, or the daemon keeping
+     * one can clear it. clearHistoryKeepingScreen() returns false, changing
+     * nothing, when it cannot.
+     */
+    bool canClearHistory() const;
+    bool clearHistoryKeepingScreen();
+
+    /**
      * Enables monitoring for activity in the session.
      * This will cause notifySessionState() to be emitted
      * with the NOTIFYACTIVITY state flag when output is
@@ -613,6 +624,18 @@ public:
     void feedRenderedScrollback(const QByteArray &cellPayload);
 
     /**
+     * After an attach to a session the daemon kept: puts before history the
+     * rows of @p data -- the pane's saved .enc, as
+     * captureRenderedScrollbackForPersist() makes it -- that the daemon's
+     * replay does not hold, the rows both have once (Screen::keepOlderHistory).
+     * The replay begins after them when the daemon was started again since
+     * they were seen (the .enc's rows then go back into the pane alone,
+     * feedScrollback()) or when its ring went round. Waits for the replay to
+     * end when it has not; a legacy byte .enc is left out.
+     */
+    void keepOlderScrollback(const QByteArray &data);
+
+    /**
      * Returns true if the scrollback ring buffer has been written to since
      * the last clearScrollbackDirty() call.
      */
@@ -811,6 +834,8 @@ private:
     void _connectPtySignals();
     /** True while the PersistentPty is digesting daemon replay or local feedScrollback bytes. */
     bool _isReplayingScrollback() const;
+    /** Puts in what keepOlderScrollback() holds, once. */
+    void putOlderScrollback();
     WId windowId() const;
 
     int            _uniqueIdentifier;
@@ -881,6 +906,7 @@ private:
     // Prompt detection state for sendTextOnceReady()
     QString _pendingReadyText;   // Text queued to send after prompt is detected
     QByteArray _promptBuffer;    // Accumulates PTY output for prompt scanning
+    QByteArray _olderScrollback; // keepOlderScrollback()'s rows until the replay has ended
     QList<QByteArray> _promptTokens; // Tokens to match at start/end of prompt line
     bool _waitingForPrompt;      // True while watching for a shell prompt
     int _scrollPendingCount;     // Remaining onReceiveBlock calls to scroll on

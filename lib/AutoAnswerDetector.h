@@ -23,7 +23,7 @@
 //
 // NOT log-only: a match here leads to a real keystroke. KSession::runAutoAnswerScan
 // feeds this detector, and on a match -- past the per-session phrase gate and
-// the one-shot latch -- sends "1" via sendTextSynthetic(). The session DAEMON's
+// the one-shot latch -- sends Enter via sendTextSynthetic(). The session DAEMON's
 // separate recognizer is the log-only one; it only reports what it would answer
 // and never injects. Do not conflate the two.
 //
@@ -37,10 +37,11 @@
 // reading exactly that question's once-only approval ("Yes"; "Yes, run it" for
 // a dynamic workflow) -- never a "don't ask again"/"allow all" grant. That is
 // all: the number of options, the key hints and the box's place on the screen
-// are not looked at. The box is answered once each time it appears, and again
-// while it still waits with the cursor at it (kAutoAnswerRecheckFirstMs). In a
-// remote login, where no AI is known to run, the key hints have to be drawn as
-// well, and KSession checks where the box and the cursor are.
+// are not looked at. KSession answers it with Enter, which takes the pointed
+// option, when the cursor is at it and it has been up for kAutoAnswerFirstMs:
+// once each time it appears, and again while it still waits
+// (kAutoAnswerRecheckFirstMs). In a remote login, where no AI is known to run,
+// the key hints have to be drawn as well, and KSession checks where the box is.
 //
 // The detector is PURE (no view dependency): it takes a visible-screen snapshot
 // and returns a match. The scan scheduling/latch/enabled-gate and the log
@@ -183,12 +184,12 @@ bool autoAnswerPromptOnScreen(const QString &screen);
 
 // Result of a scan. `matched` false => no box to answer on the grid.
 // questionRow / lastRow are visible-screen row indices (0 = top visible row);
-// the driver checks the box's place with them in a remote login, and the cursor's
-// before it answers one box again. regionHash is a per-box latch key derived from
-// the command-context rows ABOVE the question down through the option/footer rows,
-// so a genuinely different box (a different command — even one that renders Bash's
-// identical generic two-option text) gets a distinct hash and re-fires, while
-// repaints of the SAME box stay identical.
+// the driver checks the cursor's place with them, and in a remote login the
+// box's. regionHash is a per-box latch key derived from the command-context rows
+// ABOVE the question down through the option/footer rows, so a genuinely
+// different box (a different command — even one that renders Bash's identical
+// generic two-option text) gets a distinct hash and re-fires, while repaints of
+// the SAME box stay identical.
 struct AutoAnswerMatch {
     bool    matched     = false;
     QString variantId;              // e.g. "claude.edit"
@@ -240,13 +241,13 @@ AutoAnswerMatch detectAutoAnswerPrompt(const QVector<QString> &rows,
 
 // Whether `rows` holds a screen and none of its rows starts with a question
 // detectAutoAnswerPrompt knows: the box last answered has left the screen, if
-// only for one redraw. Claude Code takes the "1" and can draw the next box tens
+// only for one redraw. Claude Code takes the answer and can draw the next box tens
 // of milliseconds later, and when the same tool asks again (two background
 // agents or two parallel calls of one MCP tool) that box's rows can be the
 // answered one's cell for cell. A scan comes with the emulator's screen
 // updates, which gather 10 to 40 ms of output each, and the screen between the
 // two boxes can last 15 ms, so no scan may see it. KSession looks at every
-// block of output for this while a "1" for Claude Code in the tab holds its
+// block of output for this while an answer to Claude Code in the tab holds its
 // one-shot latch, and lets the latch go. Side-effect free.
 bool autoAnswerQuestionGone(const QVector<QString> &rows);
 
@@ -255,6 +256,10 @@ bool autoAnswerQuestionGone(const QVector<QString> &rows);
 /// there: a box is drawn in a burst, then the screen is quiet (the session
 /// daemon waits the same). Permission prompts are looked for at once.
 constexpr int kAutoAnswerSettleMs = 400;
+/// How long a Claude Code box has to be on screen, the cursor at it, before its
+/// first answer. One just drawn may not take keys yet: what is sent then goes to
+/// the input box, where Enter would send what the person has written there.
+constexpr int kAutoAnswerFirstMs = 300;
 /// A session the daemon keeps learns its foreground program up to two seconds
 /// late, and a question can come as its program starts: while the foreground is
 /// not yet known to be an AI, a look is taken again this many times, this far
@@ -262,10 +267,10 @@ constexpr int kAutoAnswerSettleMs = 400;
 constexpr int kAutoAnswerFgRetries = 3;
 constexpr int kAutoAnswerFgRetryMs = 1000;
 
-/// An answer sent as soon as its prompt is drawn can be lost: twice Claude Code
-/// took no "1", one sent 17 ms after its box matched, and each box then waited
-/// on a quiet screen, latched, with no second try, for over half a minute
-/// (measured on the MacBook Pro, 2026-12-15). So after every answer KSession
+/// An answer can be lost all the same: twice Claude Code took no "1" sent at
+/// once, 17 ms after its box matched, and each box then waited on a quiet
+/// screen, latched, with no second try, for over half a minute (measured on the
+/// MacBook Pro, 2026-12-15). So after every answer KSession
 /// looks at the screen again, kAutoAnswerRecheckFirstMs after the first answer
 /// to a prompt and kAutoAnswerRecheckMs after each later one, and while the
 /// prompt answered is still there, the same, and waiting, it answers it again.
@@ -275,8 +280,8 @@ constexpr int kAutoAnswerFgRetryMs = 1000;
 /// same and stays, and every answer goes to the input box under it. Claude Code
 /// has the cursor on option 1 while its box waits (in every recording of one,
 /// core/autoanswer_fixtures, and as read off live tabs), so its box is answered
-/// again only with the cursor at it (autoAnswerCursorAtPrompt), and then there
-/// is no last try: a box is never left waiting.
+/// only with the cursor at it (autoAnswerCursorAtPrompt), and then there is no
+/// last try: a box is never left waiting.
 constexpr int kAutoAnswerRecheckFirstMs = 1000;
 constexpr int kAutoAnswerRecheckMs = 5000;
 /// The other programs' cursor says nothing as sure: Antigravity CLI leaves it

@@ -371,6 +371,12 @@ public:
     // CAP_AUTHORITATIVE_SCROLLBACK.
     void sendActiveScreenSeed(const QByteArray &data);
 
+    // Clear History of session @p uuid: its replay holds only @p screen, the
+    // bytes that draw its screen, and the output sent after the @p drawn
+    // bytes of it the screen shows, from then on. False, sending nothing, when
+    // disconnected or the daemon has not granted CAP2_CLEAR_HISTORY.
+    bool sendClearHistory(const QByteArray &uuid, uint64_t drawn, const QByteArray &screen);
+
     // Trigger reconnection after sleep/wake or unexpected disconnect.
     // Safe to call multiple times — no-op if already connected or retrying.
     void reconnect();

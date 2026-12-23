@@ -128,6 +128,12 @@ public:
     void feedScrollback(const QByteArray &data);
     bool scrollbackDirty() const { return _scrollbackDirty; }
     void clearScrollbackDirty() { _scrollbackDirty = false; }
+    // Clear History: whether the daemon can clear its copy of this session's
+    // history now; and that done, this side's copy (the byte ring) holding
+    // only @p screen, the bytes that draw the screen. False, changing
+    // nothing, when it cannot.
+    bool canClearHistory() const;
+    bool clearHistory(const QByteArray &screen);
 
     // Mac-authoritative scrollback push pipeline. Slots wired to
     // Session::historyAppended / historyRebuilt by Session::_connectPtySignals.
@@ -248,6 +254,9 @@ private:
     uint64_t _pushEpoch = 0;
     uint64_t _pushSequence = 0;
     uint64_t _outputBytesProcessed = 0;
+    // The MSG_OUTPUT bytes drawn since CREATE_OK or ATTACH_OK, as the daemon
+    // counts them, for clearHistory(): those it sent after them it keeps.
+    uint64_t _outputSinceAttach = 0;
     bool _hasEmittedInitialSnapshot = false;
     bool _snapshotInFlight = false;
     // Internal helper used by both onSessionHistoryRebuilt() and the demote

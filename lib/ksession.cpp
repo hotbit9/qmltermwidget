@@ -38,6 +38,7 @@
 #include <QDir>        // auto-answer audit-log path resolution
 #include <QDateTime>   // auto-answer audit-log timestamps
 #include <QElapsedTimer>   // the trust answer's clock
+#include <climits>         // INT_MAX, questionAsked's indent
 
 // Konsole
 #include "KeyboardTranslator.h"
@@ -1489,6 +1490,397 @@ void KSession::refresh()
         m_session->refresh();
 }
 
+QVariantMap KSession::styledScreen() const
+{
+    if (!m_session || !m_session->emulation())
+        return QVariantMap();
+    QStringList lines, styles;
+    int cursorRow = -1, cursorIndex = -1;
+    m_session->emulation()->styledScreen(lines, styles, cursorRow, cursorIndex);
+    return QVariantMap{ { QStringLiteral("lines"), lines },
+                        { QStringLiteral("styles"), styles },
+                        { QStringLiteral("cursorRow"), cursorRow },
+                        { QStringLiteral("cursorIndex"), cursorIndex } };
+}
+
+bool KSession::questionOnScreen()
+{
+    if (!m_session || !m_session->emulation())
+        return false;
+    QStringList rows;
+    int cursorRow = -1;
+    aaScreenText(&rows, &cursorRow);
+    return questionOnScreenIn(rows, cursorRow);
+}
+
+QVariantMap KSession::questionAsked()
+{
+    if (!m_session || !m_session->emulation())
+        return {};
+    QStringList rows;
+    int cursorRow = -1;
+    aaScreenText(&rows, &cursorRow);
+    return questionAskedIn(rows, cursorRow);
+}
+
+QString KSession::arrowKey(bool up) const
+{
+    const bool appCursorKeys = m_session && m_session->emulation() && m_session->emulation()->programAppCursorKeys();
+    return Konsole::claudeTrustKey(up, appCursorKeys);
+}
+
+bool KSession::sendQuestionKeys(const QString &keys)
+{
+    if (!m_session || keys.isEmpty())
+        return false;
+    if (m_aaKeyAt.isValid() && m_aaKeyAt.elapsed() < kQuestionKeysHoldMs)
+        return false;
+    m_questionKeysAt.start();
+    if (!m_questionKeysTimer) {
+        m_questionKeysTimer = new QTimer(this);
+        m_questionKeysTimer->setSingleShot(true);
+        // Not coarse: one of 3.1 s was measured firing up to 152 ms early,
+        // inside the hold, and that scan, held, would be the last.
+        m_questionKeysTimer->setTimerType(Qt::PreciseTimer);
+        connect(m_questionKeysTimer, &QTimer::timeout, this, &KSession::runAutoAnswerScan);
+    }
+    // Past the hold's end, as m_questionKeysAt counts it in whole ms.
+    m_questionKeysTimer->start(kQuestionKeysHoldMs + 100);
+    m_session->sendText(keys);
+    return true;
+}
+
+// A row with the side borders of the boxes it is in taken off ("│ │ pwd │ │"
+// -> "pwd"), its spaces at both ends too; `boxed` says whether it had any.
+static QString questionRowText(const QString &row, bool *boxed = nullptr)
+{
+    static const QString kSides = QStringLiteral(u"\u2502\u2503");   // │ ┃
+    int from = 0, to = row.size();
+    bool sides = false;
+    for (;;) {
+        while (from < to && row.at(from).isSpace())
+            ++from;
+        while (to > from && row.at(to - 1).isSpace())
+            --to;
+        if (from < to && kSides.contains(row.at(from))) {
+            ++from;
+            sides = true;
+            if (to > from && kSides.contains(row.at(to - 1)))
+                --to;
+            continue;
+        }
+        break;
+    }
+    if (boxed)
+        *boxed = sides;
+    return row.mid(from, to - from);
+}
+
+// Whether a row is a question's key hints: it names Return, Escape or the
+// arrow keys ("↑/↓ to navigate · enter to select · esc to cancel", "enter
+// submit   ⌃] skip", "Press enter to confirm or esc to cancel").
+static bool questionHintsRow(const QString &row)
+{
+    static const QRegularExpression kKeys(QStringLiteral(u"\\b(enter|esc)\\b|\u2191/?\u2193"),
+                                          QRegularExpression::CaseInsensitiveOption);
+    return kKeys.match(row).hasMatch();
+}
+
+// Whether a row is a rule across the screen, "────".
+static bool questionRuleRow(const QString &row)
+{
+    const QString text = row.trimmed();
+    return text.size() >= 3 && text.count(QChar(0x2500)) == text.size();
+}
+
+// Whether the last list in rows [first, end) is a draft in the program's
+// input box, a rule right over it and right under it ("❯ 1. Fix the tests"
+// typed in Claude Code's, Copilot CLI's or Codex's): a question hides that
+// box while it waits, and sets its list apart with a blank row or its key
+// hints. Answering such a "question" would send the draft.
+static bool questionInInputBox(const QStringList &rows, int first, int end)
+{
+    PromptBlock block;
+    if (!find_prompt(rows.mid(first, end - first).join(QLatin1Char('\n')).toStdString(), block))
+        return false;
+    const int top = first + int(block.first_line) - 1, bottom = first + int(block.last_line) + 1;
+    return top >= 0 && bottom < rows.size() && questionRuleRow(rows.at(top)) && questionRuleRow(rows.at(bottom));
+}
+
+// The rows of `rows` a question waiting on the screen is read from, [first,
+// end), the cursor on row `cursorRow`; false for none, as
+// question_on_screen() reads that part (shared/prompt_block.h).
+static bool questionRegion(const QStringList &rows, int cursorRow, int *firstOut, int *endOut)
+{
+    const auto asks = [&rows](int first, int end) {
+        return question_on_screen(rows.mid(first, end - first).join(QLatin1Char('\n')).toStdString())
+               && !questionInInputBox(rows, first, end);
+    };
+    // The question waiting is the one at the cursor: Claude Code parks it on
+    // the pointed option while its box waits (as the auto-answer reads it,
+    // autoAnswerCursorAtPrompt). A list elsewhere on the screen is the
+    // transcript's: a prompt sent earlier shows as "❯ 1. ..." over its reply,
+    // the input box and the cursor under them (as "> 1. ..." in
+    // Antigravity's). So the cursor's paragraph is read, the cursor on it or
+    // under it past blank rows, with the three rows after it, where a list's
+    // key hints are. A cursor not known is at none.
+    const auto blank = [&rows](int i) { return i >= rows.size() || rows.at(i).trimmed().isEmpty(); };
+    if (cursorRow >= 0) {
+        int last = qMin(cursorRow, int(rows.size()) - 1);
+        while (last >= 0 && blank(last))
+            --last;
+        if (last >= 0) {
+            int first = last;
+            while (first > 0 && !blank(first - 1))
+                --first;
+            while (!blank(last + 1))
+                ++last;
+            // Antigravity leaves the cursor where its last redraw ended, not
+            // on the pointed option: as its list first shows, on its status
+            // row, under the key hints set apart from the list by a blank row
+            // ("↑/↓ Navigate · enter Select · esc Skip"); and once a write-in
+            // is chosen, in the field it opens under the list, "Your
+            // answer:" over it (agy 1.6.1). Where the cursor's paragraph
+            // starts with hints that name the arrow keys, a list's, or with
+            // that field, the paragraph over it is read with it. Not any key
+            // hint: the status row starts with "esc to cancel".
+            const bool field = rows.at(first).trimmed() == QLatin1String("Your answer:");
+            if (field) {
+                // Its key hints are under the field, past the rows it keeps
+                // for the answer: "enter Submit · esc Back".
+                int hints = last + 1;
+                while (hints < rows.size() && hints <= last + 6 && blank(hints))
+                    ++hints;
+                if (hints < rows.size() && questionHintsRow(rows.at(hints)))
+                    last = hints;
+            }
+            if (field || rows.at(first).contains(QStringLiteral(u"\u2191/\u2193"))) {
+                int above = first - 1;
+                while (above >= 0 && blank(above))
+                    --above;
+                if (above >= 0) {
+                    first = above;
+                    while (first > 0 && !blank(first - 1))
+                        --first;
+                }
+            }
+            const int end = qMin(int(rows.size()), last + 1 + 3);
+            if (asks(first, end)) {
+                *firstOut = first;
+                *endOut = end;
+                return true;
+            }
+        }
+    }
+    // Others leave the cursor away from their question: Copilot CLI on a row
+    // it redrew last over it ("○ Asking user ...", "! ... awaiting
+    // approval"), Codex on its "Working" row over the list of its
+    // request_user_input (all measured: Copilot CLI 1.0.129, Codex 0.179).
+    // There the question is the screen's last list (find_prompt's), its key
+    // hints right under it and after them nothing but two rows at most to the
+    // screen's end: a rule, a status row, a box's edge. A list in a prompt
+    // sent earlier or in an answer has no key hints under it, or the input
+    // box and its status rows after them -- as Codex's welcome list does
+    // ("Your 2026 Codex Recap"), which takes a prompt while it shows.
+    PromptBlock block;
+    if (!find_prompt(rows.join(QLatin1Char('\n')).toStdString(), block))
+        return false;
+    const int listEnd = int(block.last_line);
+    int hints = -1;
+    for (int i = listEnd + 1; i < rows.size() && i <= listEnd + 3 && hints < 0; ++i)
+        if (questionHintsRow(rows.at(i)))
+            hints = i;
+    if (hints < 0)
+        return false;
+    int after = 0;
+    for (int i = hints + 1; i < rows.size(); ++i)
+        after += !blank(i);
+    const int first = int(block.first_line), end = hints + 1;
+    if (after > 2 || !asks(first, end))
+        return false;
+    *firstOut = first;
+    *endOut = end;
+    return true;
+}
+
+// Whether a menu of the program's holds the keyboard where no question is
+// read (questionRegion): one with no numbers, which find_prompt() reads none
+// of -- Copilot CLI's /model ("❯ Copilot Fusion ✓" over its search box, "↑/↓
+// to navigate · … · enter to select · esc to cancel" the screen's last row),
+// Antigravity's ("> Gemini Helium (current)", "Keyboard: ↑/↓ Navigate …
+// enter Select  esc Go Back", its status row under it) (Copilot CLI 1.0.129,
+// agy 1.6.1). Text sent there would go into its search box, and Return pick
+// what it points at. Read at the screen's end as a question's list is when
+// the cursor is away from it: key hints naming the arrow keys, Return and
+// Escape among its last three rows, a row pointed at over them. Codex's recap
+// list ("↑↓ choose · enter select · esc dismiss") has its input box and
+// status rows under it and takes a prompt.
+static bool menuOnScreen(const QStringList &rows)
+{
+    static const QRegularExpression kArrows(QStringLiteral(u"\u2191/?\u2193"));
+    static const QRegularExpression kEnter(QStringLiteral("\\benter\\b"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kEscape(QStringLiteral("\\besc\\b"), QRegularExpression::CaseInsensitiveOption);
+    static const QRegularExpression kPointed(QStringLiteral(u"^[\u276f>\u203a\u25b8]\\s+\\S"));
+    int hints = -1;
+    for (int i = rows.size() - 1, seen = 0; i >= 0 && seen < 3 && hints < 0; --i) {
+        const QString &row = rows.at(i);
+        if (row.trimmed().isEmpty())
+            continue;
+        ++seen;
+        if (kArrows.match(row).hasMatch() && kEnter.match(row).hasMatch() && kEscape.match(row).hasMatch())
+            hints = i;
+    }
+    for (int i = hints - 1; i >= 0; --i)
+        if (kPointed.match(questionRowText(rows.at(i))).hasMatch())
+            return true;
+    return false;
+}
+
+bool KSession::questionOnScreenIn(const QStringList &rows, int cursorRow)
+{
+    int first = 0, end = 0;
+    return questionRegion(rows, cursorRow, &first, &end) || menuOnScreen(rows);
+}
+
+QVariantMap KSession::questionAskedIn(const QStringList &rows, int cursorRow)
+{
+    int first = 0, end = 0;
+    if (!questionRegion(rows, cursorRow, &first, &end)) {
+        // Codex keeps a question of its request_user_input closed under its
+        // queued inputs ("? 1 question" / "⇧← to answer") while it works on,
+        // and takes prompts meanwhile: no question waiting, one to open.
+        static const QRegularExpression kClosed(QStringLiteral(u"^\\?\\s+(\\d+)\\s+questions?$"));
+        for (int i = rows.size() - 2; i >= 0; --i) {
+            const QRegularExpressionMatch m = kClosed.match(rows.at(i).trimmed());
+            if (m.hasMatch() && rows.at(i + 1).trimmed() == QStringLiteral(u"\u21e7\u2190 to answer"))
+                return {{QStringLiteral("closed"), m.captured(1).toInt()}};
+        }
+        if (menuOnScreen(rows))
+            return {{QStringLiteral("asked"), true}, {QStringLiteral("menu"), true}};
+        return {};
+    }
+    // Read where questionOnScreen() reads it, so that what is shown is what
+    // keeps a prompt out of it; and its list as find_prompt() reads one, as
+    // every answerer of a question does.
+    QVariantMap out{{QStringLiteral("asked"), true}};
+    PromptBlock block;
+    if (!find_prompt(rows.mid(first, end - first).join(QLatin1Char('\n')).toStdString(), block))
+        return out;
+
+    // Each option as the card shows it: `label`, find_prompt's, by which an
+    // option is told apart; `title`, its first row's words, a box ticked or
+    // not ("[ ] Ham", "[✔] Ham") taken off into `checked`; and `note`, a
+    // second column on that row (Codex: "Allow   Run the tool and continue")
+    // and the rows its label goes on over: a description (Claude Code's,
+    // Codex's) or a long label wrapped (Copilot CLI's). Not a row set left of
+    // its words: under a box to tick, Claude Code's "Next" under the last,
+    // passed over; else what comes after the list, which ends the option
+    // (Claude Code's "▸ More models" under /model's, Codex's "↓" and key
+    // hints). An option's first row is the one its label starts with.
+    static const QRegularExpression kLead(QStringLiteral(u"^(?:[\u203a\u276f\u25cf\u25b6\u25c9>](?:[ \u00a0]|(?=\\d)))?\\s*(?:\\d+\\.\\s+)?"));
+    static const QRegularExpression kBox(QStringLiteral(u"^\\[( |\u2714|\u2713|x|X)\\]\\s+"));
+    static const QRegularExpression kColumn(QStringLiteral("\\s{3,}"));
+    const int listFirst = first + int(block.first_line), listLast = first + int(block.last_line);
+    QVariantList options;
+    int row = listFirst;
+    for (size_t k = 0; k < block.options.size(); ++k) {
+        const QString label = QString::fromStdString(block.options[k].label);
+        const QString next = k + 1 < block.options.size() ? QString::fromStdString(block.options[k + 1].label) : QString();
+        const auto words = [&](int i) { return questionRowText(rows.at(i)).remove(kLead); };
+        while (row < listLast && !label.startsWith(words(row)))
+            ++row;
+        QString title = words(row), note;
+        QVariantMap option{{QStringLiteral("label"), label}, {QStringLiteral("number"), int(block.options[k].number)}};
+        const QRegularExpressionMatch box = kBox.match(title);
+        if (box.hasMatch()) {
+            option.insert(QStringLiteral("checked"), box.captured(1) != QLatin1String(" "));
+            title.remove(0, box.capturedLength());
+        }
+        const QRegularExpressionMatch column = kColumn.match(title);
+        if (column.hasMatch()) {
+            note = title.mid(column.capturedEnd());
+            title.truncate(column.capturedStart());
+        }
+        const int titleAt = rows.at(row).indexOf(title);
+        for (++row; row <= listLast; ++row) {
+            const QString more = questionRowText(rows.at(row));
+            if (more.isEmpty() || (!next.isEmpty() && next.startsWith(words(row)) && !words(row).isEmpty()))
+                break;
+            if (rows.at(row).indexOf(more) < titleAt) {
+                if (box.hasMatch())
+                    continue;
+                break;
+            }
+            note += (note.isEmpty() ? QString() : QStringLiteral(" ")) + more;
+        }
+        option.insert(QStringLiteral("title"), title);
+        option.insert(QStringLiteral("note"), note);
+        options << option;
+    }
+    out.insert(QStringLiteral("options"), options);
+    out.insert(QStringLiteral("pointed"), int(block.pointed));
+    out.insert(QStringLiteral("numbered"), block.numbered);
+
+    // What is shown over the list, up to where the program set it apart from
+    // what came before: a rule or a box's edge outside any box (Claude Code's
+    // and Antigravity's rule over the question, Copilot's box top), two blank
+    // rows once something has been read (Codex's and Antigravity's
+    // questions, with no rule over them; Codex sets its leave to run a
+    // command two blank rows over its list), or a screenful's worth. One
+    // inside the question's box -- Copilot's rule under its title, the box
+    // around the command it asks about -- is passed over.
+    constexpr int kMostRows = 12;
+    const auto drawnOnly = [](const QString &s) {
+        for (const QChar c : s)
+            if (!c.isSpace() && (c.unicode() < 0x2500 || c.unicode() > 0x257F))
+                return false;
+        return true;
+    };
+    QStringList over;
+    int blanks = 0, texts = 0;
+    for (int i = listFirst - 1; i >= 0 && texts < kMostRows; --i) {
+        const QString &raw = rows.at(i);
+        bool boxed = false;
+        const QString text = questionRowText(raw, &boxed);
+        if (text.isEmpty()) {
+            if (texts > 0 && ++blanks >= 2)
+                break;
+            over.prepend(QString());
+            continue;
+        }
+        if (drawnOnly(text)) {
+            if (boxed)
+                continue;
+            break;
+        }
+        blanks = 0;
+        ++texts;
+        // Its indent kept (a command's, under the words that name it),
+        // counted from the row least indented, its side borders gone.
+        over.prepend(QString(qMax(0, int(raw.indexOf(text))), QLatin1Char(' ')) + text);
+    }
+    while (!over.isEmpty() && over.first().isEmpty())
+        over.removeFirst();
+    while (!over.isEmpty() && over.last().isEmpty())
+        over.removeLast();
+    int indent = INT_MAX;
+    for (const QString &row : std::as_const(over))
+        if (!row.isEmpty())
+            indent = qMin(indent, int(row.size() - row.trimmed().size()));
+    for (QString &row : over)
+        row = row.mid(qMin(indent, int(row.size())));
+    out.insert(QStringLiteral("text"), over.join(QLatin1Char('\n')));
+
+    QStringList hints;
+    for (int i = listLast + 1; i < end; ++i) {
+        const QString hint = questionRowText(rows.at(i));
+        if (!hint.isEmpty() && !drawnOnly(hint))
+            hints << hint;
+    }
+    out.insert(QStringLiteral("hints"), hints.join(QLatin1Char('\n')));
+    return out;
+}
+
 QString KSession::getRecentPlainText(int maxLines) const
 {
     if (!m_session)
@@ -1558,6 +1950,22 @@ void KSession::feedScrollback(const QByteArray &data, int rows, int cols)
 {
     if (m_session)
         m_session->feedScrollback(data, rows, cols);
+}
+
+void KSession::keepOlderScrollback(const QByteArray &data)
+{
+    if (m_session)
+        m_session->keepOlderScrollback(data);
+}
+
+bool KSession::canClearHistory() const
+{
+    return m_session && m_session->canClearHistory();
+}
+
+bool KSession::clearHistoryKeepingScreen()
+{
+    return m_session && m_session->clearHistoryKeepingScreen();
 }
 
 int KSession::screenLines() const
@@ -1647,7 +2055,7 @@ void KSession::sendAutoAnswerPolicy(bool enabled)
 // stream) because the emulator has already resolved Claude's absolute-cursor /
 // CHA-column dialect into a clean grid — making detection immune to the byte
 // recognizer's dialect fragility. On a confirmed box, option 1 its once-only yes,
-// for an enabled session, runAutoAnswerScan() injects the answer "1" once, and
+// for an enabled session, runAutoAnswerScan() injects the answer, Enter, once, and
 // again on each recheck (aaRecheckSoon) that finds the box still waiting.
 // ---------------------------------------------------------------------------
 
@@ -1783,7 +2191,7 @@ static QString aaResendPrefix(int tries)
 }
 
 // An answer to one of Claude Code's boxes:
-//   "<iso-time> session=<8> [ai=remote] variant=<id> opt1=\"<label>\" sent=\"1\""
+//   "<iso-time> session=<8> [ai=remote] variant=<id> opt1=\"<label>\" sent=\"Enter\""
 static void aaAuditLog(const QString &sess, const QString &variantId,
                        const QString &opt1Label, bool remote, int tries = 1)
 {
@@ -1792,7 +2200,7 @@ static void aaAuditLog(const QString &sess, const QString &variantId,
         what += QStringLiteral("ai=remote ");
     what += QStringLiteral("variant=")  + variantId;
     what += QStringLiteral(" opt1=\"")  + opt1Label + QLatin1Char('"');
-    what += QStringLiteral(" sent=\"1\"");
+    what += QStringLiteral(" sent=\"Enter\"");
     aaAuditWrite(sess, what);
 }
 
@@ -1835,8 +2243,8 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         if (!m_autoAnswerDebounce) {
             m_autoAnswerDebounce = new QTimer(this);
             m_autoAnswerDebounce->setSingleShot(true);
-            // No wait for the output to settle: a prompt is answered as soon as
-            // it is on screen. The zero-length timer only gathers the screen
+            // No wait for the output to settle: a prompt is seen as soon as it
+            // is on screen. The zero-length timer only gathers the screen
             // updates of one pass of the event loop into one scan.
             m_autoAnswerDebounce->setInterval(0);
             connect(m_autoAnswerDebounce, &QTimer::timeout,
@@ -1862,7 +2270,7 @@ void KSession::setAutoAnswerEnabled(bool enabled)
         // by two parallel calls -- and the screen between them can last 15 ms,
         // within one of the emulator's screen updates, so no scan may see it
         // and the second box would read as the one already answered.
-        // While a "1" for Claude Code in this tab holds the latch, every block
+        // While an answer to Claude Code in this tab holds the latch, every block
         // of output is looked at as it reaches the screen (receivedData follows
         // the block into the emulator), and the latch goes once no known
         // question is left on screen. Nothing is answered here: the next scan
@@ -1898,6 +2306,9 @@ void KSession::setAutoAnswerEnabled(bool enabled)
             m_autoAnswerDebounce->stop();
         if (m_aaRecheckTimer)
             m_aaRecheckTimer->stop();
+        if (m_aaFirstTimer)
+            m_aaFirstTimer->stop();
+        m_aaBoxSeen.invalidate();
         m_aaLatchActive = false;
         m_aaLatchHash = 0;
         m_aaLatchSignature.clear();
@@ -1936,6 +2347,10 @@ void KSession::setAutoAnswerEnabledPhrases(const QStringList &phraseIds)
 void KSession::runAutoAnswerScan()
 {
     if (!m_autoAnswerEnabled || !m_session || !m_session->emulation())
+        return;
+    // Held by keys answering a question from elsewhere (sendQuestionKeys);
+    // m_questionKeysTimer scans again once that is over.
+    if (m_questionKeysAt.isValid() && m_questionKeysAt.elapsed() < kQuestionKeysHoldMs)
         return;
 
     // The program in the tab's foreground decides the path: Claude Code's boxes
@@ -2005,11 +2420,10 @@ void KSession::runAutoAnswerScan()
         return;
 
     // In a tab running Claude Code a known question with the pointer on its
-    // once-only "Yes" is answered, and nothing else is checked: the box goes
-    // once answered, and the latch below answers it once; only to answer it
-    // again must the cursor be at it. In a remote login no AI is known to run in
-    // the tab, so the screen has to show the whole box, its key hints included,
-    // at the bottom of the output with the cursor at it.
+    // once-only "Yes" and the cursor at it is answered, and nothing else is
+    // checked: the box goes once answered, and the latch below answers it once.
+    // In a remote login no AI is known to run in the tab, so the screen has to
+    // show the whole box, its key hints included, at the bottom of the output.
     Konsole::AutoAnswerDiag diag;
     const Konsole::AutoAnswerMatch m = Konsole::detectAutoAnswerPrompt(rows, &diag, remote);
 
@@ -2026,9 +2440,9 @@ void KSession::runAutoAnswerScan()
                         + QStringLiteral(" attempts=") + QString::number(diag.attempts.size()));
         }
         // Box gone from the visible grid -> re-arm so the next genuine box logs.
-        // In a remote login a box answered with "1" whose prompt is still on
-        // screen has only lost part of itself to a redraw (its footer, say), and
-        // stays latched until that prompt is gone or replaced.
+        // In a remote login an answered box whose prompt is still on screen has
+        // only lost part of itself to a redraw (its footer, say), and stays
+        // latched until that prompt is gone or replaced.
         const bool boxStillShown = remote && m_aaLatchSignatureFromBox && !m_aaLatchSignature.isEmpty()
             && Konsole::matchAutoAnswerPrompt(aaScreenText(), Konsole::autoAnswerRemotePhrases(),
                                               m_autoAnswerEnabledPhrases).signature
@@ -2037,6 +2451,7 @@ void KSession::runAutoAnswerScan()
             m_aaLatchActive = false;
             m_aaLatchHash = 0;
         }
+        m_aaBoxSeen.invalidate();
         if (remote)
             runAutoAnswerPromptScan(Konsole::autoAnswerRemotePhrases(), QStringLiteral("remote"), true);
         return;
@@ -2092,13 +2507,16 @@ void KSession::runAutoAnswerScan()
         return;
     }
 
-    // In a remote login the box has to be the one waiting for input, not old
-    // output with the far end's shell line under it. While its box waits,
-    // Claude Code parks the cursor on the pointed option's row (read on every
-    // scan of 2.1.326's Bash, MCP, edit and create boxes). So the cursor has to
-    // be on the box, below it past blank rows only, or anywhere above it, where
-    // a Windows host's ConPTY may park it. A cursor not known is not at the box.
-    if (remote && !Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, true)) {
+    // The box has to be the one waiting for input, not one quoted in a reply
+    // with the input box under it, nor, in a remote login, old output with the
+    // far end's shell line under it: Enter there would send what the person has
+    // written. While its box waits, Claude Code parks the cursor on the pointed
+    // option's row (read on every scan of 2.1.326's Bash, MCP, edit and create
+    // boxes). So the cursor has to be on the box, below it past blank rows only,
+    // or, in a remote login, anywhere above it, where a Windows host's ConPTY
+    // may park it. A cursor not known is not at the box.
+    if (!Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, remote)) {
+        m_aaBoxSeen.invalidate();
         decline(QStringLiteral("cursor|") + QString::number(m.regionHash),
                 QStringLiteral("DECLINE reason=cursor_not_at_prompt variant=") + m.variantId
                     + QStringLiteral(" boxRows=") + QString::number(m.questionRow) + QLatin1Char('-')
@@ -2135,23 +2553,17 @@ void KSession::runAutoAnswerScan()
     // that leaves no known question on screen -- see setAutoAnswerEnabled) or a
     // genuinely different box appears (-> different regionHash). The one thing
     // the latch lets through: the box answered still here, the same, on the
-    // recheck after an answer -- the "1" was lost -- gets "1" again, every
-    // check above passed on this screen once more (kAutoAnswerRecheckFirstMs)
-    // and the cursor at it.
+    // recheck after an answer -- the Enter was lost -- gets Enter again, every
+    // check above passed on this screen once more (kAutoAnswerRecheckFirstMs).
     const auto sendAgain = [&]() {
         ++m_aaSent;
-        m_session->sendTextSynthetic(QStringLiteral("1"));
+        aaSendKeys(QStringLiteral("\r"));
         aaAuditLog(m_session->daemonSessionId().left(8), m.variantId, m.opt1Label, remote, m_aaSent);
         aaRecheckSoon();
     };
     if (m_aaLatchActive && m_aaLatchHash == m.regionHash) {
         if (m_aaRecheckDue) {
-            // A box quoted in a reply matches too, and stays: its answers go to
-            // the input box under it, where the cursor is. While a box waits,
-            // Claude Code has the cursor on its option 1. (A remote login's
-            // cursor was looked at above.)
-            if (remote || Konsole::autoAnswerCursorAtPrompt(rows, m.questionRow, m.lastRow, curRow, false))
-                sendAgain();
+            sendAgain();
             return;
         }
         decline(QStringLiteral("latch|") + QString::number(m.regionHash),
@@ -2162,7 +2574,7 @@ void KSession::runAutoAnswerScan()
 
     // In a remote login the prompt path may have answered this prompt already,
     // with Enter, before the box's footer was drawn. On the recheck after that
-    // Enter, the box whole and still here takes "1", latched as a box from then.
+    // Enter, the box whole and still here takes another, latched as a box from then.
     if (remote && !promptSignature.isEmpty() && promptSignature == m_aaLatchSignature
             && !m_aaLatchSignatureFromBox) {
         if (m_aaRecheckDue) {
@@ -2178,6 +2590,28 @@ void KSession::runAutoAnswerScan()
         return;
     }
 
+    // A box just drawn may not take keys yet, and the input box gets them
+    // instead: it is answered once it has been up for kAutoAnswerFirstMs. A
+    // quiet screen starts no scan by then, so a timer does. The wait is the
+    // box's own: one drawn in the place of another starts it again, whatever
+    // the scans between the two saw.
+    if (!m_aaBoxSeen.isValid() || m_aaBoxSeenHash != m.regionHash) {
+        m_aaBoxSeen.start();
+        m_aaBoxSeenHash = m.regionHash;
+    }
+    const qint64 wait = Konsole::kAutoAnswerFirstMs - m_aaBoxSeen.elapsed();
+    if (wait > 0) {
+        if (!m_aaFirstTimer) {
+            m_aaFirstTimer = new QTimer(this);
+            m_aaFirstTimer->setSingleShot(true);
+            connect(m_aaFirstTimer, &QTimer::timeout, this, &KSession::runAutoAnswerScan);
+        }
+        if (!m_aaFirstTimer->isActive())
+            m_aaFirstTimer->start(int(wait));
+        return;
+    }
+    m_aaBoxSeen.invalidate();
+
     m_aaLatchActive = true;
     m_aaLatchHash = m.regionHash;
     m_aaLatchLocal = !remote;
@@ -2186,26 +2620,28 @@ void KSession::runAutoAnswerScan()
     // Every condition has ALREADY been checked above, so reaching here means
     // ALL of: the session is enabled (top-of-function guard); Claude Code runs
     // in the tab, or in a remote login a whole box is drawn at the bottom of the
-    // output with the cursor at it; a known question is on screen with the
+    // output; a known question is on screen with the cursor at it and the
     // pointer on option 1, which reads exactly its once-only approval ("Yes",
-    // never a standing grant); the phrase is on for this session; and this
-    // box has not been answered yet (one-shot latch just claimed). Injection
-    // only rides that result — it adds no new decision.
+    // never a standing grant); the phrase is on for this session; the box has
+    // been up for a moment; and it has not been answered yet (one-shot latch
+    // just claimed). Injection only rides that result — it adds no new decision.
     //
-    // Send the single byte "1" (0x31, NO carriage return) down THIS session's
-    // own PTY via the SAME path a user keystroke takes: KSession::sendText ->
-    // Session::sendText -> Vt102Emulation::sendText (a synthetic keypress) ->
-    // Emulation::sendData -> _shellProcess (for a daemon session, PersistentPty
-    // -> DaemonClient::sendInput => one MSG_INPUT for THIS session id). Claude's
-    // permission UI accepts the bare digit with no Enter, so no CR is appended.
-    // sendTextSynthetic, NOT sendText: a real keypress emits
+    // Send Enter (CR), which takes the option the pointer is on, down THIS
+    // session's own PTY via the SAME path a user keystroke takes:
+    // KSession::sendText -> Session::sendText -> Vt102Emulation::sendText (a
+    // synthetic keypress) -> Emulation::sendData -> _shellProcess (for a daemon
+    // session, PersistentPty -> DaemonClient::sendInput => one MSG_INPUT for
+    // THIS session id). Not the digit "1", which the box takes too: one sent
+    // before the box takes keys is typed into the input box and stays there,
+    // where Enter leaves nothing.
+    // sendTextSynthetic (aaSendKeys), NOT sendText: a real keypress emits
     // outputFromKeypressEvent() -> ScreenWindow::scrollToEnd(), which re-pins
     // output tracking. Auto-answer fires while the user may be deliberately
     // scrolled back reading history, and using the keypress path yanked them
     // to the bottom on every box. Confirmed in the field: repeated
     // "TRACK 0->1 via=scrollToEnd" transitions, one per auto-answered prompt.
     // The byte sent is identical; only the scroll side effect is dropped.
-    m_session->sendTextSynthetic(QStringLiteral("1"));
+    aaSendKeys(QStringLiteral("\r"));
     m_aaSent = 1;
     aaRecheckSoon();
     if (remote) {
@@ -2218,7 +2654,7 @@ void KSession::runAutoAnswerScan()
     aaAuditLog(auditSess, m.variantId, m.opt1Label, remote);
 
     os_log(aaLog(),
-           "APP-AA fired: variant=%{public}s opt1=%{public}s sent=\"1\" qrow=%d lastrow=%d cursor=%d,%d rows=%d",
+           "APP-AA fired: variant=%{public}s opt1=%{public}s sent=\"Enter\" qrow=%d lastrow=%d cursor=%d,%d rows=%d",
            m.variantId.toUtf8().constData(),
            m.opt1Label.toUtf8().constData(),
            m.questionRow, m.lastRow, curRow, curCol, int(rows.size()));
@@ -2308,7 +2744,7 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
             if (!remote && m_aaSent >= Konsole::kAutoAnswerPromptTries)
                 return;
             ++m_aaSent;
-            m_session->sendTextSynthetic(QStringLiteral("\r"));
+            aaSendKeys(QStringLiteral("\r"));
             aaAuditPromptLog(m_session->daemonSessionId().left(8), aiName, m.phraseId, m.option, m_aaSent);
             aaRecheckSoon();
             return;
@@ -2322,11 +2758,17 @@ void KSession::runAutoAnswerPromptScan(const QVector<Konsole::AutoAnswerPhrase> 
     m_aaLatchSignatureFromBox = false;
 
     // Down this session's own PTY as a synthetic keypress, as the Claude Code
-    // path sends its "1": no scroll side effect for a person reading history.
-    m_session->sendTextSynthetic(QStringLiteral("\r"));
+    // path sends its Enter: no scroll side effect for a person reading history.
+    aaSendKeys(QStringLiteral("\r"));
     m_aaSent = 1;
     aaRecheckSoon();
     aaAuditPromptLog(m_session->daemonSessionId().left(8), aiName, m.phraseId, m.option);
+}
+
+void KSession::aaSendKeys(const QString &keys)
+{
+    m_session->sendTextSynthetic(keys);
+    m_aaKeyAt.start();
 }
 
 void KSession::aaRecheckSoon()
@@ -2450,15 +2892,15 @@ void KSession::runClaudeTrustScan()
         return;
     case Konsole::ClaudeTrustStep::Down:
         // The look after its redraw decides on Return.
-        m_session->sendTextSynthetic(Konsole::claudeTrustKey(false, appCursorKeys));
+        aaSendKeys(Konsole::claudeTrustKey(false, appCursorKeys));
         return;
     case Konsole::ClaudeTrustStep::Up:
         // The look after its redraw checks the pointer went back.
-        m_session->sendTextSynthetic(Konsole::claudeTrustKey(true, appCursorKeys));
+        aaSendKeys(Konsole::claudeTrustKey(true, appCursorKeys));
         decline(step.reason + QStringLiteral(" up=sent"));
         return;
     case Konsole::ClaudeTrustStep::Return:
-        m_session->sendTextSynthetic(QStringLiteral("\r"));
+        aaSendKeys(QStringLiteral("\r"));
         aaAuditTrustLog(m_session->daemonSessionId().left(8));
         os_log(aaLog(),
                "APP-AA fired: variant=claude.trust sent=\"Down,Enter\" qrow=%d lastrow=%d cursor=%d,%d rows=%d",

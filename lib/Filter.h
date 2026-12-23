@@ -28,6 +28,7 @@
 #include <QHash>
 #include <QElapsedTimer>
 #include <QRegularExpression>
+#include <QUrl>
 #include <QVector>
 
 namespace Konsole
@@ -285,6 +286,16 @@ public:
     UrlFilter();
 
     static QString trimUrlBoundary(const QString& url);
+    /**
+     * The web or e-mail address in @p line whose match covers @p column, as
+     * this filter finds one in a line of the terminal's, trimmed as
+     * trimUrlBoundary() trims it; empty for none. [@p start, @p end) is
+     * where the trimmed address is in @p line.
+     */
+    static QString urlAt(const QString& line, int column, int* start = nullptr, int* end = nullptr);
+    /** What @p url, an address as urlAt() gives it, opens: http:// before
+     *  one with no scheme, mailto: before an e-mail address. */
+    static QUrl urlToOpen(const QString& url);
 
 protected:
     RegExpFilter::HotSpot* newHotSpot(int,int,int,int) override;
