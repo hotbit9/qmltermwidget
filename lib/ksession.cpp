@@ -876,13 +876,13 @@ void KSession::sendColorScheme(const QColor &fontColor, const QColor &background
     //     fontColor was already used, so this is a no-op there.) We deliberately do
     //     NOT read sourceTable[0]: that color-table default-fore entry can lag the
     //     local override at send time and would ship the raw scheme grey.
-    //   - Background: native-color profiles keep the scheme background
-    //     (sourceTable[1]); CRT profiles use the processed profile background.
+    //   - Background: the processed profile background, which is also the local
+    //     default-background override of native-color profiles.
     QColor fg = fontColor.isValid() ? fontColor
                                     : (preserveAnsiColors ? sourceTable[0].color
                                                           : QColor(255, 255, 255, 255));
-    QColor bg = preserveAnsiColors ? sourceTable[1].color
-                                   : (backgroundColor.isValid() ? backgroundColor : QColor(0, 0, 0, 255));
+    QColor bg = backgroundColor.isValid() ? backgroundColor
+                                          : (preserveAnsiColors ? sourceTable[1].color : QColor(0, 0, 0, 255));
     writeRGBA(p, fg);
 
     writeRGBA(p + 4, bg);
@@ -1434,7 +1434,8 @@ int KSession::updateSessionMeta(uint32_t windowId, uint16_t tabIndex,
                                            pane.value(QStringLiteral("place")).toString(),
                                            pane.value(QStringLiteral("name")).toString(),
                                            pane.value(QStringLiteral("autoTitle")).toString(),
-                                           pane.value(QStringLiteral("main")).toBool());
+                                           pane.value(QStringLiteral("main")).toBool(),
+                                           pane.value(QStringLiteral("orchestrator")).toString());
     const auto inByte = [](int v) { return v >= 0 && v <= 255; };
     QByteArray frameRgb;
     if (inByte(frameR) && inByte(frameG) && inByte(frameB)) {

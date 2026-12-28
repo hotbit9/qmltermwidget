@@ -547,7 +547,15 @@ void Session::addView(TerminalDisplay * widget)
 
         widget->setAlternateScreen(_emulation->programAlternateScreen());
 
-        widget->setScreenWindow(_emulation->createWindow());
+        ScreenWindow *window = _emulation->createWindow();
+        widget->setScreenWindow(window);
+        // Its window on the output goes with it: a view may come and go while
+        // the session runs on.
+        connect(widget, &QObject::destroyed, _emulation, [emulation = _emulation, window] {
+            emulation->removeWindow(window);
+        });
+        connect(_emulation, &Emulation::imageSizeChanged, widget, &TerminalDisplay::sessionSizeChanged);
+        emit widget->sessionSizeChanged();
     }
 
     //connect view signals and slots
@@ -666,7 +674,7 @@ void Session::run()
         int seedLines = -1;
         int seedColumns = -1;
         for (TerminalDisplay *view : std::as_const(_views)) {
-            if (!(view->isVisible() || view->backgroundSizeActive())
+            if (view->onlooker() || !(view->isVisible() || view->backgroundSizeActive())
                     || view->lines() < 2 || view->columns() < 2)
                 continue;
             seedLines = (seedLines == -1) ? view->lines() : qMin(seedLines, view->lines());
@@ -948,6 +956,8 @@ void Session::updateTerminalSize()
     // will be shown at.
     while ( viewIter.hasNext() ) {
         TerminalDisplay * view = viewIter.next();
+        if (view->onlooker())
+            continue;
         if (view->lines() >= VIEW_LINES_THRESHOLD &&
                 view->columns() >= VIEW_COLUMNS_THRESHOLD) {
             fallbackLines = (fallbackLines == -1) ? view->lines() : qMin(fallbackLines, view->lines());
@@ -2571,7 +2581,7 @@ QString Session::getRecentPlainText(int maxLines) const
 {
     // Extract the terminal's RENDERED conversation as plain UTF-8 text — the
     // CLEAN text the user actually sees on screen, with all escape codes,
-    // colours and cursor motion already resolved by the emulator. This is used
+    // colors and cursor motion already resolved by the emulator. This is used
     // by the Mac app to build a content fingerprint of a `claude` TUI session
     // and hand it to the daemon, which matches it against the local Claude
     // .jsonl transcripts to deterministically pick the right one (the daemon

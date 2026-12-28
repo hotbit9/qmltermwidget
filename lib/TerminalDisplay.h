@@ -113,6 +113,7 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(QFont font                READ getVTFont       WRITE setVTFont      NOTIFY vtFontChanged           )
    Q_PROPERTY(QString colorScheme       READ colorScheme     WRITE setColorScheme NOTIFY colorSchemeChanged      )
    Q_PROPERTY(bool defaultForegroundColorEnabled READ defaultForegroundColorEnabled WRITE setDefaultForegroundColorEnabled NOTIFY defaultForegroundColorChanged)
+   Q_PROPERTY(QColor defaultBackgroundColor READ defaultBackgroundColor WRITE setDefaultBackgroundColor NOTIFY defaultBackgroundColorChanged)
    Q_PROPERTY(QColor defaultForegroundColor READ defaultForegroundColor WRITE setDefaultForegroundColor NOTIFY defaultForegroundColorChanged)
    Q_PROPERTY(bool keyboardCursorColorEnabled READ keyboardCursorColorEnabled WRITE setKeyboardCursorColorEnabled NOTIFY keyboardCursorColorChanged)
    Q_PROPERTY(QColor keyboardCursorColor READ keyboardCursorColor WRITE setKeyboardCursorColorQml NOTIFY keyboardCursorColorChanged)
@@ -120,6 +121,10 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    Q_PROPERTY(int lineSpacing           READ lineSpacing     WRITE setLineSpacing NOTIFY lineSpacingChanged      )
    Q_PROPERTY(bool sessionSizeActive    READ sessionSizeActive WRITE setSessionSizeActive NOTIFY sessionSizeActiveChanged)
    Q_PROPERTY(bool backgroundSizeActive READ backgroundSizeActive WRITE setBackgroundSizeActive NOTIFY backgroundSizeActiveChanged)
+   Q_PROPERTY(bool onlooker             READ onlooker        WRITE setOnlooker    NOTIFY onlookerChanged         )
+   // The session's own size, as columns by lines, which an onlooker takes as
+   // its own by being as large as it needs.
+   Q_PROPERTY(QSize sessionSize         READ sessionSize                          NOTIFY sessionSizeChanged      )
    Q_PROPERTY(bool terminalUsesMouse    READ getUsesMouse                         NOTIFY usesMouseChanged        )
    Q_PROPERTY(int lines                 READ lines                                NOTIFY changedContentSizeSignal)
    Q_PROPERTY(int columns               READ columns                              NOTIFY changedContentSizeSignal)
@@ -158,7 +163,7 @@ class KONSOLEPRIVATE_EXPORT TerminalDisplay : public QQuickPaintedItem
    // The prompts a paired device typed to Claude Code, where they are on view:
    // what the "from <device>" tags are drawn from (see updatePromptTags()).
    Q_PROPERTY(QVariantList promptTags   READ promptTags                           NOTIFY promptTagsChanged       )
-   // The colours of text that has none of its own, for something drawn over
+   // The colors of text that has none of its own, for something drawn over
    // the text to look like it.
    Q_PROPERTY(QColor plainForegroundColor READ plainForegroundColor               NOTIFY plainColorsChanged      )
    Q_PROPERTY(QColor plainBackgroundColor READ plainBackgroundColor               NOTIFY plainColorsChanged      )
@@ -172,6 +177,13 @@ public:
      *  the shown one, sets its session's size (Session::updateTerminalSize). */
     bool backgroundSizeActive() const { return _backgroundSizeActive; }
     void setBackgroundSizeActive(bool active);
+
+    /** True for one more view of a session that another view shows: it never
+     *  sets the session's size, whatever its own, nor holds a resize of it
+     *  back (Session::updateTerminalSize). Set before the session is. */
+    bool onlooker() const { return _onlooker; }
+    void setOnlooker(bool onlooker);
+    QSize sessionSize() const;
 
     /** Returns the terminal color palette used by the display. */
     const ColorEntry* colorTable() const;
@@ -576,6 +588,11 @@ public:
     // of the character at that point.
     void getCharacterPosition(const QPointF& widgetPoint,int& line,int& column) const;
 
+    // returns the cell of the image the cursor is drawn in; when the image
+    // holds no cursor (hidden, or outside the window) returns cursorPosition(),
+    // which may then lie outside the image: check before indexing _image
+    Q_INVOKABLE QPoint cursorCell() const;
+
     void disableBracketedPasteMode(bool disable) { _disabledBracketedPasteMode = disable; }
     bool bracketedPasteModeIsDisabled() const { return _disabledBracketedPasteMode; }
 
@@ -759,6 +776,8 @@ public slots:
     void setDefaultForegroundColorEnabled(bool enabled);
     QColor defaultForegroundColor() const;
     void setDefaultForegroundColor(const QColor &color);
+    QColor defaultBackgroundColor() const;
+    void setDefaultBackgroundColor(const QColor &color);
 
     // QMLTermWidget: QML-friendly setter for the keyboard cursor color.
     // When enabled, the given color is forced (setKeyboardCursorColor(false,
@@ -842,6 +861,7 @@ signals:
     void availableColorSchemesChanged();
     void colorSchemeChanged();
     void defaultForegroundColorChanged();
+    void defaultBackgroundColorChanged();
     void keyboardCursorColorChanged();
     void fullCursorHeightChanged();
     void blinkingCursorStateChanged();
@@ -852,6 +872,8 @@ signals:
     void cursorCharacterChanged();
     void sessionSizeActiveChanged();
     void backgroundSizeActiveChanged();
+    void onlookerChanged();
+    void sessionSizeChanged();
     void promptTagsChanged();
     void plainColorsChanged();
     void minimumColumnsChanged();
@@ -1129,11 +1151,6 @@ private:
     // returns the position of the cursor in columns and lines
     QPoint cursorPosition() const;
 
-    // returns the cell of the image the cursor is drawn in; when the image
-    // holds no cursor (hidden, or outside the window) returns cursorPosition(),
-    // which may then lie outside the image: check before indexing _image
-    QPoint cursorCell() const;
-
     // redraws the cursor
     void updateCursor();
 
@@ -1239,6 +1256,7 @@ private:
     // has: it sets the session's size as if it were shown, so a program
     // started in a background tab sees the size it will be shown at.
     bool _backgroundSizeActive = false;
+    bool _onlooker = false;
     bool _visibleRepaintPending = false;
     bool _screenWindowResizeFrozen = false;
     Character* _image; // [lines][columns]
@@ -1381,7 +1399,7 @@ private:
 
     // Apply/clear the default-foreground and keyboard-cursor color overrides
     // based on their value + enabled flags (see the Q_PROPERTYs above).
-    void applyDefaultForegroundOverride();
+    void applyDefaultColorOverrides();
     void applyKeyboardCursorColor();
 
     QTermWidget::KeyboardCursorShape _cursorShape;
@@ -1397,6 +1415,9 @@ private:
     // re-applied after every setColorScheme() so scheme reloads don't clobber it.
     QColor _defaultForegroundColor;
     bool _defaultForegroundEnabled = false;
+    // the same for the default background, index DEFAULT_BACK_COLOR, applied
+    // with the foreground's: while _defaultForegroundEnabled, if valid.
+    QColor _defaultBackgroundColor;
 
     // desired keyboard cursor color + enable flag.  _keyboardCursorColorEnabled
     // gates whether _keyboardCursorColorValue is forced via setKeyboardCursorColor().

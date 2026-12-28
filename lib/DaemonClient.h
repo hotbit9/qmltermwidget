@@ -74,7 +74,8 @@ public:
     /// grant one. CAP2_PANES gates every pane message below,
     /// CAP2_CONTROL_ORIGIN says who asked for a close, and CAP2_APP_TAB_CHECK
     /// which tab a close or a split was judged in -- taken only along with
-    /// both of the others, as the daemon grants it. CAP2_PANE_ARRANGE gates
+    /// both of the others, as the daemon grants it -- and CAP2_ORCHESTRATOR
+    /// whose AI tool asked, taken only along with that. CAP2_PANE_ARRANGE gates
     /// swapping panes and turning a split, taken only along with CAP2_PANES
     /// and CAP2_APP_TAB_CHECK, and CAP2_PANE_SIZE moving a divider and
     /// CAP2_PROFILES profile requests, each taken only along with
@@ -146,7 +147,7 @@ public:
     /// `paneBlock` is a block from paneBlock(), sent after the founder trailer
     /// only when the window trailers go out and the daemon granted CAP2_PANES.
     /// Returns 0 when nothing was sent, 1 when the META went out without the
-    /// block, 2 when it went out with it. `frameRgb`, the frame's colour as the
+    /// block, 2 when it went out with it. `frameRgb`, the frame's color as the
     /// app draws it, 3 bytes R, G, B, goes last and only with the block:
     /// anything after the block is ignored by every daemon that takes one.
     int sendSessionMeta(const QByteArray &uuid, uint32_t windowId,
@@ -161,14 +162,17 @@ public:
                         const QByteArray &frameRgb = QByteArray());
     /// A META pane block, without its length: [36B tab id][2B index][2B count]
     /// [2B len][place][2B len][name][2B len][automatic title][1B flags], flags
-    /// PANE_BLOCK_MAIN for the tab's main pane. Empty when the
+    /// PANE_BLOCK_MAIN for the tab's main pane and, for its Orchestrator, who made
+    /// it that: PANE_BLOCK_ORCHESTRATOR for `orchestrator` "person" and
+    /// PANE_BLOCK_ORCHESTRATOR_BY_AI for "ai". Empty when the
     /// daemon would drop it: a tab id that is not a lowercase uuid, a count of
     /// 0 or over PANE_COUNT_MAX, or an index past the count. A place outside
     /// a-z and '-', or longer than PANE_PLACE_MAX, is sent empty, as is any
     /// place of a one-pane tab; the two texts are cut to PANE_NAME_MAX bytes at
     /// a character boundary.
     static QByteArray paneBlock(const QString &tabId, int index, int count, const QString &place,
-                                const QString &name, const QString &autoTitle, bool main = false);
+                                const QString &name, const QString &autoTitle, bool main = false,
+                                const QString &orchestrator = QString());
     void sendProfileList(const QByteArray &data);
     void sendProfileIndex(const QByteArray &uuid, uint16_t index);
     // Per-session auto-answer permission policy. Gated on CAP_AUTO_ANSWER_POLICY
@@ -260,6 +264,22 @@ public:
     /// the next one. Returns false when nothing was sent.
     bool sendTabHandoverRevoke(const QString &targetSessionId);
 
+    /// Have an ask of the app's own shown on remote clients too
+    /// (CAP3_PANE_ASKS): an AI tool wants a browser, simulator or editor pane,
+    /// or a device another one holds. `ask` holds askId, a number of the app's
+    /// that no other of its asks has, secondsLeft, kind (an AppAskKind),
+    /// askerSession, askerTitle, askerAi, targetTitle, reason, held, showing,
+    /// holderAi and holderTitle; a text too long for the protocol is cut.
+    /// Answered by paneAskAnswered(), when someone answers it there. End each
+    /// with sendPaneAskDone(). Returns false when nothing was sent: not
+    /// connected, a daemon without the bit, an ask it would refuse, or one told
+    /// on this connection already.
+    bool sendPaneAsk(const QVariantMap &ask);
+    /// That ask is over, whoever answered it, or it ended unanswered;
+    /// `outcome` is a TabHandoverOutcome. Sent only for one told on this
+    /// connection and not ended yet. Returns false when nothing was sent.
+    bool sendPaneAskDone(quint32 askId, quint8 outcome);
+
     /// What remote clients are shown, each a whole payload: a pane's
     /// MSG_PANE_AI_SESSION, a pane's MSG_PANE_AI_ASK, the
     /// MSG_CLOSED_TABS list. Each goes only to a daemon that granted its bit
@@ -289,6 +309,10 @@ public:
     /// false when nothing was sent: no connection, the bit not granted, a
     /// payload shorter than its two counts, or the payload last sent.
     bool sendBrowsingData(const QByteArray &payload);
+    /// One MSG_CHAT_FEED: [36B session_id][1B kind][4B epoch][4B seq][json].
+    /// False when nothing was sent: no connection, CAP2_CHAT_FEED not granted,
+    /// `sessionId` no session's id, no such kind, or no json or too much of it.
+    bool sendChatFeed(const QString &sessionId, quint8 kind, quint32 epoch, quint32 seq, const QByteArray &json);
     /// Answer a paneAiResumeRequested(), paneAiAnswerRequested(),
     /// closedTabReopenRequested(), closedTabDeleteRequested(),
     /// remoteBrowserRequested() or remoteBrowsingRequested() with a
@@ -472,6 +496,12 @@ signals:
     /// paneAiResumeRequested().
     void remoteBrowsingRequested(quint32 requestId, quint8 op, const QString &id, const QString &folderId,
                                  quint16 index, const QString &text, const QString &url);
+    /// A pane's chat on remote clients (CAP2_CHAT_FEED only): one shows it, or
+    /// asks for it afresh; none shows it any more; one asks for `action` in it,
+    /// answered as paneAiResumeRequested(). `json` is UTF-8, not read here.
+    void chatOpenRequested(const QString &sessionId, const QString &json);
+    void chatCloseRequested(const QString &sessionId);
+    void chatActionRequested(quint32 requestId, const QString &sessionId, int action, const QString &json);
     /// A client asked for this session's tab to sit at `tabIndex` within
     /// `windowId`. Separate from sessionMetaReceived so the rename path keeps
     /// its existing signature and cannot be disturbed by layout traffic.
@@ -483,27 +513,32 @@ signals:
     /// to be carried out only while that session is in that tab; empty when
     /// there is nothing to check (the daemon sent NULs, or it does not check).
     /// Anything else is passed on as it came, and is no tab's id.
+    /// `requesterSessionId`: the tab whose AI tool asked for a close of
+    /// `targetSessionId`, from a daemon that granted CAP2_ORCHESTRATOR; empty for
+    /// one in no tab, for a person, and from any other daemon.
     void windowControlRequested(quint8 action, quint32 targetWindowId, quint16 targetTabIndex,
                                 const QString &targetSessionId = QString(), quint8 origin = 0,
-                                const QString &expectedTabId = QString());
+                                const QString &expectedTabId = QString(),
+                                const QString &requesterSessionId = QString());
     /// A helper (crtplus, run by an AI tool in a tab) asked for a new tab.
-    /// `originSessionId` names the tab it is running in, whose window the new
-    /// tab belongs in; `folder` and `command` may be empty, meaning the defaults
-    /// a tab opened by hand would get, and `title` names the tab (empty lets it
-    /// name itself). Every request must be answered with sendTabOpenResponse(),
-    /// or the caller waits out the daemon's deadline.
+    /// `originSessionId` names the tab it is running in, or one it named, whose
+    /// window the new tab belongs in; `folder` and `command` may be empty,
+    /// meaning the defaults a tab opened by hand would get, and `title` names the
+    /// tab (empty lets it name itself). `requesterSessionId`: as for
+    /// windowControlRequested(). Every request must be answered with
+    /// sendTabOpenResponse(), or the caller waits out the daemon's deadline.
     void tabOpenRequested(quint32 requestId, const QString &originSessionId,
                           const QString &folder, const QString &command,
-                          const QString &title);
+                          const QString &title, const QString &requesterSessionId);
     /// A helper asked for a new pane beside the pane running `paneSessionId`
     /// (MSG_PANE_OPEN_REQ, CAP2_PANES only). `direction` is the wire's
     /// PANE_SPLIT_* byte, unchecked; `folder`, `command` and `name` may be
-    /// empty. `expectedTabId`: the tab the daemon judged the split in, as for
-    /// windowControlRequested(). Every request must be answered with
-    /// sendPaneOpenResponse().
+    /// empty. `expectedTabId`: the tab the daemon judged the split in, and
+    /// `requesterSessionId` whose AI tool asked, as for windowControlRequested().
+    /// Every request must be answered with sendPaneOpenResponse().
     void paneOpenRequested(quint32 requestId, const QString &paneSessionId, quint8 direction,
                            const QString &folder, const QString &command, const QString &name,
-                           const QString &expectedTabId);
+                           const QString &expectedTabId, const QString &requesterSessionId);
     /// A helper asked to rearrange panes (MSG_PANE_ARRANGE_REQ,
     /// CAP2_PANE_ARRANGE only). `op` is the wire's PANE_ARRANGE_* byte,
     /// unchecked: SWAP trades the panes running `paneSessionId` and
@@ -568,10 +603,22 @@ signals:
     void tabHandoverAsked(const QVariantMap &ask);
     /// The ask ended (MSG_TAB_HANDOVER_DONE); `outcome` is a TabHandoverOutcome.
     void tabHandoverDone(quint32 askId, quint8 outcome);
+    /// A person answered an ask of sendPaneAsk() on a remote client
+    /// (MSG_TAB_HANDOVER_ANSWER). It ends nothing: the app decides, unless the
+    /// ask has ended meanwhile, and says how it ended with sendPaneAskDone().
+    void paneAskAnswered(quint32 askId, bool allow);
     /// A Claude Code turn that hooks report began (`busy`) or ended in
     /// `sessionId` (MSG_TAB_TURN, CAP2_APP_NOTICE only); after each handshake,
     /// once for each turn under way then.
     void sessionTurn(const QString &sessionId, bool busy);
+    /// Claude Code compacted its conversation in the middle of a turn in
+    /// `sessionId` (MSG_TAB_COMPACT, CAP2_ORCHESTRATOR only), at `unixMs`: by
+    /// itself (`automatic`) or for the person's /compact, from `before` to
+    /// `after` tokens, 0 for those not told; `reminded` when the pane is its
+    /// tab's Orchestrator and its Claude Code was told so again. Once for each
+    /// compact.
+    void sessionCompacted(const QString &sessionId, double unixMs, bool automatic, bool reminded, double before,
+                          double after);
     /// The tab `from` acted on or wrote to `to` (MSG_TAB_LINK, CAP2_TAB_LINK
     /// only): `kind` a TabLinkKind, at `unixMs`. Never what was said.
     void tabLinked(const QString &from, const QString &to, int kind, qint64 unixMs);
@@ -579,7 +626,8 @@ signals:
     /// (MSG_TAB_HANDOVER_GROUP); it comes before the asks it names.
     void tabHandoverGrouped(quint32 groupId, const QVariantList &askIds);
     /// Every tab handed over now (MSG_TAB_HANDOVER_STATE), the whole list each
-    /// time, as rows of {target, owner, ownerTitle}.
+    /// time, as rows of {target, owner, ownerTitle, opened}; `opened`: its owner
+    /// opened it itself, false from a daemon that did not grant CAP2_ORCHESTRATOR.
     void tabHandoverState(const QVariantList &handovers);
     // Daemon -> Mac: please build + send a content fingerprint for this claude
     // session so the daemon can match its local .jsonl transcript. Routed to the
@@ -655,6 +703,7 @@ private:
     static constexpr int kReconnectIntervalMs = 2000;
     uint32_t _capabilities;
     uint32_t _capabilities2;
+    uint32_t _capabilities3;
     bool _authenticated;
     bool _reconnecting;  // true while auto-reconnect retry loop is active
     bool _refusedForVersion = false;  // see refusedForVersion()
@@ -664,6 +713,9 @@ private:
     // answered or taken back, and both are forgotten with the connection.
     QSet<quint32> _handoverAsks;
     QSet<QByteArray> _handedOverTabs;
+    // The app's own asks this connection's daemon was told of (sendPaneAsk())
+    // and that are not over: only these can be answered or ended there.
+    QSet<quint32> _paneAsks;
     void _forgetTabHandovers();
 
     // The MSG_TAB_ACTION_REQs that came on this connection and have no answer

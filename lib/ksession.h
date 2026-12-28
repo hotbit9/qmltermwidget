@@ -306,9 +306,10 @@ public:
     bool attentionFlagged() const { return m_attentionFlagged; }
 
     /// `pane` describes this pane for the META pane block: tabId, index,
-    /// count, place, name and autoTitle (see DaemonClient::paneBlock). Returns
+    /// count, place, name, autoTitle, main and orchestrator (see
+    /// DaemonClient::paneBlock). Returns
     /// 0 when nothing was sent, 1 when the META went out without the block, 2
-    /// when it went out with it. frameR/G/B: the frame's colour as the app
+    /// when it went out with it. frameR/G/B: the frame's color as the app
     /// draws it, 0-255 each, sent with the block; any of them out of range
     /// sends none.
     Q_INVOKABLE int updateSessionMeta(uint32_t windowId, uint16_t tabIndex,

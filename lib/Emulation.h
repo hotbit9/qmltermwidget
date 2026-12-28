@@ -159,6 +159,9 @@ public:
    */
   ScreenWindow* createWindow();
 
+  /** Deletes @p window, made by createWindow(), its view being gone. */
+  void removeWindow(ScreenWindow *window);
+
   /** Returns the size of the screen image which the emulation produces */
   QSize imageSize() const;
 

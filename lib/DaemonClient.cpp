@@ -45,18 +45,14 @@ static constexpr uint32_t kAppCapabilities2 = CAP2_TAB_ACTION |
     CAP2_PANES | CAP2_CONTROL_ORIGIN | CAP2_APP_TAB_CHECK | CAP2_PANE_ARRANGE | CAP2_PANE_SIZE | CAP2_PROFILES |
     CAP2_PANE_AI_RESUME | CAP2_PANE_AI_ASK | CAP2_CLOSED_TABS | CAP2_CLOSED_TAB_DELETE | CAP2_QUIET_NOTICE |
     CAP2_BROWSER | CAP2_REMOTE_BROWSER | CAP2_REMOTE_BROWSING | CAP2_APP_NOTICE | CAP2_PROMPT_SOURCE |
-    CAP2_TAB_LINK | CAP2_CLEAR_HISTORY;
+    CAP2_TAB_LINK | CAP2_CLEAR_HISTORY | CAP2_CHAT_FEED | CAP2_ORCHESTRATOR;
+// And in TLV_CAPS3.
+static constexpr uint32_t kAppCapabilities3 = CAP3_PANE_ASKS;
 
-// The TLV_CAPS2 word of a HELLO_OK payload:
+// The capability word in the item `tag` of a HELLO_OK payload:
 //   [1B version][4B caps][4B pid][2B mlen][model][2B vlen][version][TLV items]
-// masked to what this client offered. 0 when the item is missing, as from a
-// daemon that predates it. CAP2_APP_TAB_CHECK only along with CAP2_PANES and
-// CAP2_CONTROL_ORIGIN, the only way the daemon grants it: its layouts have the
-// origin byte last. CAP2_PANE_ARRANGE only along with CAP2_PANES and
-// CAP2_APP_TAB_CHECK, CAP2_PANE_SIZE and CAP2_PROFILES only along with
-// CAP2_PANE_ARRANGE, and CAP2_CLOSED_TAB_DELETE only along with
-// CAP2_CLOSED_TABS, the only ways the daemon grants them.
-static uint32_t helloOkCapabilities2(const uint8_t *payload, uint32_t len)
+// 0 when the item is missing, as from a daemon that predates it.
+static uint32_t helloOkWord(const uint8_t *payload, uint32_t len, uint8_t tag)
 {
     if (len < 11) return 0;
     const uint32_t versionAt = 11u + read_u16_le(payload + 9);
@@ -65,11 +61,26 @@ static uint32_t helloOkCapabilities2(const uint8_t *payload, uint32_t len)
     if (tlvAt > len) return 0;
     const uint8_t *value = nullptr;
     size_t valueLen = 0;
-    if (!find_tlv(payload + tlvAt, len - tlvAt, TLV_CAPS2, &value, &valueLen) || valueLen != 4)
+    if (!find_tlv(payload + tlvAt, len - tlvAt, tag, &value, &valueLen) || valueLen != 4)
         return 0;
-    uint32_t granted = read_u32_le(value) & kAppCapabilities2;
+    return read_u32_le(value);
+}
+
+// The TLV_CAPS2 word of a HELLO_OK payload, masked to what this client
+// offered. CAP2_APP_TAB_CHECK only along with CAP2_PANES and
+// CAP2_CONTROL_ORIGIN, the only way the daemon grants it: its layouts have the
+// origin byte last. CAP2_ORCHESTRATOR only along with CAP2_APP_TAB_CHECK, whose
+// tab id its requester follows. CAP2_PANE_ARRANGE only along with CAP2_PANES and
+// CAP2_APP_TAB_CHECK, CAP2_PANE_SIZE and CAP2_PROFILES only along with
+// CAP2_PANE_ARRANGE, and CAP2_CLOSED_TAB_DELETE only along with
+// CAP2_CLOSED_TABS, the only ways the daemon grants them.
+static uint32_t helloOkCapabilities2(const uint8_t *payload, uint32_t len)
+{
+    uint32_t granted = helloOkWord(payload, len, TLV_CAPS2) & kAppCapabilities2;
     if ((granted & (CAP2_PANES | CAP2_CONTROL_ORIGIN)) != (CAP2_PANES | CAP2_CONTROL_ORIGIN))
         granted &= ~CAP2_APP_TAB_CHECK;
+    if (!(granted & CAP2_APP_TAB_CHECK))
+        granted &= ~CAP2_ORCHESTRATOR;
     if ((granted & (CAP2_PANES | CAP2_APP_TAB_CHECK)) != (CAP2_PANES | CAP2_APP_TAB_CHECK))
         granted &= ~CAP2_PANE_ARRANGE;
     if (!(granted & CAP2_PANE_ARRANGE))
@@ -83,7 +94,7 @@ static uint32_t helloOkCapabilities2(const uint8_t *payload, uint32_t len)
 // close, a split or a rearrangement: empty for the NULs that mean nothing to
 // check, else the bytes as they came. One that is no tab's id then matches no
 // tab, and the request is refused rather than carried out unchecked. Also reads
-// a rearrangement's other pane, NULs for none.
+// a rearrangement's other pane and who asked (CAP2_ORCHESTRATOR), NULs for none.
 static QString checkedTabAt(const uint8_t *at)
 {
     static const uint8_t nuls[SESSION_ID_LEN] = {};
@@ -145,6 +156,7 @@ DaemonClient::DaemonClient(QObject *parent)
     , _reconnectAttempts(0)
     , _capabilities(0)
     , _capabilities2(0)
+    , _capabilities3(0)
     , _authenticated(false)
     , _reconnecting(false)
 {
@@ -192,6 +204,7 @@ bool DaemonClient::connectToDaemon()
     _refusedForVersion = false;
     _capabilities = 0;
     _capabilities2 = 0;
+    _capabilities3 = 0;
     _forgetTabHandovers();
     _forgetAppState();
     _heldNotes.clear();   // their panes send their own again on the next connection
@@ -232,21 +245,26 @@ bool DaemonClient::connectToDaemon()
     // HELLO payload: [1B version][4B capabilities][4B client_pid]
     //               [2B 2][2B LOCAL_PROTOCOL_VERSION]
     //               [TLV_CAPS2 item: 1B tag][1B len = 4][4B caps2]
+    //               [TLV_CAPS3 item: 1B tag][1B len = 4][4B caps3]
     // A daemon of another LOCAL_PROTOCOL_VERSION refuses us with MSG_ERROR; one
     // whose executable has been replaced exits instead of answering, and the
     // reconnect loop reaches the new one.
     const uint16_t versionLen = sizeof(LOCAL_PROTOCOL_VERSION);
-    QByteArray hello(11 + versionLen + 6, Qt::Uninitialized);
+    QByteArray hello(11 + versionLen + 2 * 6, Qt::Uninitialized);
     uint8_t *helloData = reinterpret_cast<uint8_t *>(hello.data());
     helloData[0] = PROTOCOL_VERSION;
     write_u32_le(helloData + 1, DAEMON_CAPABILITIES);
     write_u32_le(helloData + 5, static_cast<uint32_t>(QCoreApplication::applicationPid()));
     write_u16_le(helloData + 9, versionLen);
     write_u16_le(helloData + 11, LOCAL_PROTOCOL_VERSION);
-    // Offered to every daemon: an older one ignores what follows the version.
+    // Offered to every daemon: an older one ignores what follows the version,
+    // or the item it does not know.
     helloData[11 + versionLen] = TLV_CAPS2;
     helloData[12 + versionLen] = 4;
     write_u32_le(helloData + 13 + versionLen, kAppCapabilities2);
+    helloData[17 + versionLen] = TLV_CAPS3;
+    helloData[18 + versionLen] = 4;
+    write_u32_le(helloData + 19 + versionLen, kAppCapabilities3);
 
     _sendRawMessage(MSG_HELLO, helloData, static_cast<uint32_t>(hello.size()));
     _socket->flush();  // Flush synchronously during handshake only
@@ -326,6 +344,7 @@ bool DaemonClient::connectToDaemon()
         // uint32_t daemonPid = read_u32_le(payload + 5);
     }
     _capabilities2 = helloOkCapabilities2(payload, payloadLen);
+    _capabilities3 = helloOkWord(payload, payloadLen, TLV_CAPS3) & kAppCapabilities3;
     _authenticated = true;
 
     // Consume the HELLO_OK message from the receive buffer
@@ -362,6 +381,7 @@ void DaemonClient::disconnectFromDaemon()
     _authenticated = false;
     _capabilities = 0;
     _capabilities2 = 0;
+    _capabilities3 = 0;
     _forgetTabHandovers();
     _forgetAppState();
     _heldNotes.clear();   // their panes send their own again on the next connection
@@ -933,7 +953,8 @@ void DaemonClient::sendSessionRuntimeState(const QByteArray &uuid, quint8 flags)
 }
 
 QByteArray DaemonClient::paneBlock(const QString &tabId, int index, int count, const QString &place,
-                                   const QString &name, const QString &autoTitle, bool main)
+                                   const QString &name, const QString &autoTitle, bool main,
+                                   const QString &orchestrator)
 {
     if (!isLowercaseUuid(tabId)) return QByteArray();
     if (count < 1 || count > PANE_COUNT_MAX || index < 0 || index >= count) return QByteArray();
@@ -957,7 +978,9 @@ QByteArray DaemonClient::paneBlock(const QString &tabId, int index, int count, c
     block.append(nameBytes);
     appendU16(block, autoBytes.size());
     block.append(autoBytes);
-    block.append(static_cast<char>(main ? PANE_BLOCK_MAIN : 0));
+    block.append(static_cast<char>((main ? PANE_BLOCK_MAIN : 0)
+                                   | (orchestrator == QLatin1String("person") ? PANE_BLOCK_ORCHESTRATOR : 0)
+                                   | (orchestrator == QLatin1String("ai") ? PANE_BLOCK_ORCHESTRATOR_BY_AI : 0)));
     return block;
 }
 
@@ -999,7 +1022,7 @@ int DaemonClient::sendSessionMeta(const QByteArray &uuid, uint32_t windowId,
     // field.
     const bool sendBlock = sendWindowUuid && (_capabilities2 & CAP2_PANES)
                            && !paneBlock.isEmpty() && paneBlock.size() <= 0xFFFF;
-    // The frame colour needs the block before it: without one, a daemon would
+    // The frame color needs the block before it: without one, a daemon would
     // read its bytes as the window trailer.
     const bool sendFrame = sendBlock && frameRgb.size() == 3;
 
@@ -1400,10 +1423,64 @@ bool DaemonClient::sendTabHandoverRevoke(const QString &targetSessionId)
     return true;
 }
 
+bool DaemonClient::sendPaneAsk(const QVariantMap &ask)
+{
+    const quint32 askId = ask.value(QStringLiteral("askId")).toUInt();
+    const quint32 seconds = ask.value(QStringLiteral("secondsLeft")).toUInt();
+    const int kind = ask.value(QStringLiteral("kind")).toInt();
+    const QString asker = ask.value(QStringLiteral("askerSession")).toString();
+    if (!isConnected() || !(_capabilities3 & CAP3_PANE_ASKS) || _paneAsks.contains(askId)) return false;
+    // The daemon passes on none that breaks a rule, and would only log it.
+    if (askId == 0 || seconds == 0 || seconds > TAB_HANDOVER_ASK_MS / 1000 || kind < APP_ASK_BROWSER ||
+        kind > APP_ASK_DEVICE || !isLowercaseUuid(asker))
+        return false;
+
+    // [4B ask_id][4B seconds_left][36B asker session][36B NULs]
+    // [2B len][asker title][2B len][asker AI][2B len][target title][2B 0][2B 0][2B len][reason]
+    // [1B kind][1B flags][2B len][showing][2B len][holder AI][2B len][holder title]
+    QByteArray payload(4 + 4, Qt::Uninitialized);
+    write_u32_le(reinterpret_cast<uint8_t *>(payload.data()), askId);
+    write_u32_le(reinterpret_cast<uint8_t *>(payload.data()) + 4, seconds);
+    payload.append(asker.toLatin1());
+    payload.append(static_cast<int>(SESSION_ID_LEN), '\0');
+    const auto appendText = [&payload, &ask](const char *key, size_t max) {
+        const QByteArray text = utf8Prefix(ask.value(QLatin1String(key)).toString(), static_cast<int>(max));
+        appendU16(payload, static_cast<int>(text.size()));
+        payload.append(text);
+    };
+    appendText("askerTitle", TAB_OPEN_MAX_TITLE);
+    appendText("askerAi", TAB_HANDOVER_TEXT_MAX);
+    appendText("targetTitle", TAB_OPEN_MAX_TITLE);
+    appendU16(payload, 0);   // a tab's command and folder, which none of these has
+    appendU16(payload, 0);
+    appendText("reason", TAB_HANDOVER_REASON_MAX);
+    payload.append(static_cast<char>(kind));
+    payload.append(static_cast<char>(ask.value(QStringLiteral("held")).toBool() ? APP_ASK_HELD : 0));
+    appendText("showing", APP_ASK_SHOWING_MAX);
+    appendText("holderAi", TAB_HANDOVER_TEXT_MAX);
+    appendText("holderTitle", TAB_OPEN_MAX_TITLE);
+    _paneAsks.insert(askId);
+    _sendRawMessage(MSG_TAB_HANDOVER_ASK, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
+bool DaemonClient::sendPaneAskDone(quint32 askId, quint8 outcome)
+{
+    if (!isConnected() || !_paneAsks.remove(askId)) return false;
+    // [4B ask_id][1B TabHandoverOutcome]
+    uint8_t payload[4 + 1];
+    write_u32_le(payload, askId);
+    payload[4] = outcome;
+    _sendRawMessage(MSG_TAB_HANDOVER_DONE, payload, sizeof(payload));
+    return true;
+}
+
 void DaemonClient::_forgetTabHandovers()
 {
     _handoverAsks.clear();
     _handedOverTabs.clear();
+    _paneAsks.clear();
 }
 
 // A pane's record or question: the item is the pane, the session id that starts
@@ -1473,6 +1550,24 @@ bool DaemonClient::sendWebSettings(const QByteArray &payload)
     if (payload.size() < static_cast<int>(WEB_SETTINGS_MIN) || payload == _webSettingsSent) return false;
     _webSettingsSent = payload;
     _sendRawMessage(MSG_WEB_SETTINGS, reinterpret_cast<const uint8_t *>(payload.constData()),
+                    static_cast<uint32_t>(payload.size()));
+    return true;
+}
+
+bool DaemonClient::sendChatFeed(const QString &sessionId, quint8 kind, quint32 epoch, quint32 seq,
+                                const QByteArray &json)
+{
+    if (!isConnected() || !(_capabilities2 & CAP2_CHAT_FEED)) return false;
+    if (!isLowercaseUuid(sessionId) || kind < CHAT_FEED_STATE || kind > CHAT_FEED_GONE || json.isEmpty()
+        || json.size() > qsizetype(CHAT_FEED_MAX - CHAT_FEED_FIXED)) return false;
+    QByteArray payload = sessionId.toLatin1();
+    payload.append(static_cast<char>(kind));
+    uint8_t place[8];
+    write_u32_le(place, epoch);
+    write_u32_le(place + 4, seq);
+    payload.append(reinterpret_cast<const char *>(place), sizeof(place));
+    payload.append(json);
+    _sendRawMessage(MSG_CHAT_FEED, reinterpret_cast<const uint8_t *>(payload.constData()),
                     static_cast<uint32_t>(payload.size()));
     return true;
 }
@@ -1950,6 +2045,7 @@ void DaemonClient::_onDisconnected()
     _authenticated = false;
     _capabilities = 0;
     _capabilities2 = 0;
+    _capabilities3 = 0;
     _forgetTabHandovers();
     _forgetAppState();
     _heldNotes.clear();   // their panes send their own again on the next connection
@@ -2053,6 +2149,7 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             _capabilities = read_u32_le(payload + 1);
         }
         _capabilities2 = helloOkCapabilities2(payload, len);
+        _capabilities3 = helloOkWord(payload, len, TLV_CAPS3) & kAppCapabilities3;
         _authenticated = true;
         break;
     }
@@ -2675,6 +2772,40 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         break;
     }
 
+    case MSG_CHAT_OPEN:
+    case MSG_CHAT_CLOSE: {
+        // [36B session_id], and the JSON of an open.
+        if (!(_capabilities2 & CAP2_CHAT_FEED)) break;
+        const bool open = type == MSG_CHAT_OPEN;
+        const QString sessionId = len >= SESSION_ID_LEN ? checkedTabAt(payload) : QString();
+        if (!isLowercaseUuid(sessionId) || (open ? len == SESSION_ID_LEN : len != SESSION_ID_LEN)) {
+            qWarning() << "DaemonClient: a chat's open or close is malformed";
+            break;
+        }
+        if (open)
+            emit chatOpenRequested(sessionId, QString::fromUtf8(reinterpret_cast<const char *>(payload + SESSION_ID_LEN),
+                                                                static_cast<qsizetype>(len - SESSION_ID_LEN)));
+        else
+            emit chatCloseRequested(sessionId);
+        break;
+    }
+
+    case MSG_CHAT_ACTION: {
+        // [4B request_id][36B session_id][1B action][JSON]
+        if (!(_capabilities2 & CAP2_CHAT_FEED)) break;
+        const quint32 requestId = len > CHAT_ACTION_FIXED ? read_u32_le(payload) : 0;
+        const QString sessionId = requestId != 0 ? checkedTabAt(payload + 4) : QString();
+        if (!isLowercaseUuid(sessionId)) {
+            qWarning() << "DaemonClient: CHAT_ACTION request is malformed";
+            break;
+        }
+        _rememberRemoteAction(requestId);
+        emit chatActionRequested(requestId, sessionId, payload[4 + SESSION_ID_LEN],
+                                 QString::fromUtf8(reinterpret_cast<const char *>(payload + CHAT_ACTION_FIXED),
+                                                   static_cast<qsizetype>(len - CHAT_ACTION_FIXED)));
+        break;
+    }
+
     case MSG_REMOTE_BROWSING_REQ: {
         // [4B request_id][1B op][1B len][id][1B len][folder_id][2B index]
         // [2B len][text][2B len][url], exactly REMOTE_BROWSING_REQ_FIXED + the
@@ -2789,13 +2920,16 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
                                 (payload[0] == WINDOW_CONTROL_CLOSE_TAB ||
                                  payload[0] == WINDOW_CONTROL_CLOSE_PANE);
         const quint32 checkedLen = tabChecked ? SESSION_ID_LEN : 0;
+        // One that granted CAP2_ORCHESTRATOR puts whose helper asked after that.
+        const quint32 requesterLen = tabChecked && (_capabilities2 & CAP2_ORCHESTRATOR) ? SESSION_ID_LEN : 0;
         // CLOSE_TAB may name its tab by a session in it as well: a position goes
         // stale the moment an earlier tab closes, and a close sent before the new
         // positions arrive would land on the wrong tab.
         const bool tabBySession = payload && payload[0] == WINDOW_CONTROL_CLOSE_TAB &&
-                                  len == 1 + 4 + 2 + SESSION_ID_LEN + checkedLen + originLen;
-        const quint32 expectedLen = ((paneAction || tabBySession) ? (1 + 4 + 2 + SESSION_ID_LEN + checkedLen)
-                                                                  : (1 + 4 + 2)) + originLen;
+                                  len == 1 + 4 + 2 + SESSION_ID_LEN + checkedLen + requesterLen + originLen;
+        const quint32 expectedLen = ((paneAction || tabBySession)
+                                         ? (1 + 4 + 2 + SESSION_ID_LEN + checkedLen + requesterLen)
+                                         : (1 + 4 + 2)) + originLen;
         if (len != expectedLen) {
             qWarning() << "DaemonClient: WINDOW_CONTROL_REQ payload has invalid size";
             break;
@@ -2815,16 +2949,20 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         const quint8 origin = withOrigin ? payload[len - 1] : 0;
         const QString expectedTabId = (tabChecked && !targetSessionId.isEmpty())
                                           ? checkedTabAt(payload + 7 + SESSION_ID_LEN) : QString();
+        const QString requester = (requesterLen && !targetSessionId.isEmpty())
+                                      ? checkedTabAt(payload + 7 + SESSION_ID_LEN + checkedLen) : QString();
         emit windowControlRequested(action, targetWindowId, targetTabIndex, targetSessionId, origin,
-                                    expectedTabId);
+                                    expectedTabId, requester);
         break;
     }
 
     case MSG_TAB_OPEN_REQ: {
         // [4B request_id][36B origin_session][2B cwd_len][cwd][2B cmd_len][cmd]
-        // [2B title_len][title]
+        // [2B title_len][title], then [36B requester] from a daemon that granted
+        // CAP2_ORCHESTRATOR: the tab whose helper asked.
         // The daemon has already resolved the origin to a real session id and put
         // its own request id on this, so both fields are taken as they come.
+        const quint32 requesterLen = (_capabilities2 & CAP2_ORCHESTRATOR) ? SESSION_ID_LEN : 0;
         const quint32 fixed = 4 + SESSION_ID_LEN + 2;
         if (len < fixed) {
             qWarning() << "DaemonClient: TAB_OPEN_REQ payload has invalid size";
@@ -2845,7 +2983,7 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             break;
         }
         const quint32 titleLen = read_u16_le(payload + titleAt);
-        if (len != titleAt + 2 + titleLen) {
+        if (len != titleAt + 2 + titleLen + requesterLen) {
             qWarning() << "DaemonClient: TAB_OPEN_REQ title runs past the payload";
             break;
         }
@@ -2856,18 +2994,22 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             static_cast<int>(commandLen));
         const QString title = QString::fromUtf8(
             reinterpret_cast<const char *>(payload + titleAt + 2), static_cast<int>(titleLen));
-        emit tabOpenRequested(requestId, originSessionId, folder, command, title);
+        const QString requester = requesterLen ? checkedTabAt(payload + titleAt + 2 + titleLen) : QString();
+        emit tabOpenRequested(requestId, originSessionId, folder, command, title, requester);
         break;
     }
 
     case MSG_PANE_OPEN_REQ: {
         // [4B request_id][36B pane][1B direction][2B cwd_len][cwd][2B cmd_len][cmd]
         // [2B name_len][name], then [36B tab_id] from a daemon that granted
-        // CAP2_APP_TAB_CHECK: the tab it judged the split in.
+        // CAP2_APP_TAB_CHECK: the tab it judged the split in; and after it
+        // [36B requester] from one that granted CAP2_ORCHESTRATOR: the tab whose
+        // helper asked.
         // Only a daemon that granted CAP2_PANES forwards one; from any other it
         // is not this message.
         if (!(_capabilities2 & CAP2_PANES)) break;
         const quint32 checkedLen = (_capabilities2 & CAP2_APP_TAB_CHECK) ? SESSION_ID_LEN : 0;
+        const quint32 requesterLen = (_capabilities2 & CAP2_ORCHESTRATOR) ? SESSION_ID_LEN : 0;
         const quint32 fixed = 4 + SESSION_ID_LEN + 1 + 2;
         if (len < fixed) {
             qWarning() << "DaemonClient: PANE_OPEN_REQ payload has invalid size";
@@ -2889,7 +3031,7 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             break;
         }
         const quint32 nameLen = read_u16_le(payload + nameAt);
-        if (len != nameAt + 2 + nameLen + checkedLen) {
+        if (len != nameAt + 2 + nameLen + checkedLen + requesterLen) {
             qWarning() << "DaemonClient: PANE_OPEN_REQ fields do not fill the payload";
             break;
         }
@@ -2901,7 +3043,9 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         const QString name = QString::fromUtf8(
             reinterpret_cast<const char *>(payload + nameAt + 2), static_cast<int>(nameLen));
         const QString expectedTabId = checkedLen ? checkedTabAt(payload + nameAt + 2 + nameLen) : QString();
-        emit paneOpenRequested(requestId, paneSessionId, direction, folder, command, name, expectedTabId);
+        const QString requester = requesterLen ? checkedTabAt(payload + nameAt + 2 + nameLen + checkedLen)
+                                               : QString();
+        emit paneOpenRequested(requestId, paneSessionId, direction, folder, command, name, expectedTabId, requester);
         break;
     }
 
@@ -3198,6 +3342,25 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         break;
     }
 
+    case MSG_TAB_COMPACT: {
+        // [36B session_id][8B unix_ms][1B flags][8B before][8B after], from a
+        // daemon that granted CAP2_ORCHESTRATOR only. The numbers are the
+        // transcript's, as a helper read them: any is shown, none acted on.
+        if (!(_capabilities2 & CAP2_ORCHESTRATOR)) break;
+        if (len != TAB_COMPACT_LEN) {
+            qWarning() << "DaemonClient: TAB_COMPACT payload is malformed";
+            break;
+        }
+        const uint8_t flags = payload[TAB_COMPACT_AT_FLAGS];
+        emit sessionCompacted(QString::fromLatin1(reinterpret_cast<const char *>(payload),
+                                                  static_cast<int>(SESSION_ID_LEN)),
+                              static_cast<double>(read_u64_le(payload + TAB_COMPACT_AT_MS)),
+                              (flags & TAB_COMPACT_AUTO) != 0, (flags & TAB_COMPACT_REMINDED) != 0,
+                              static_cast<double>(read_u64_le(payload + TAB_COMPACT_AT_BEFORE)),
+                              static_cast<double>(read_u64_le(payload + TAB_COMPACT_AT_AFTER)));
+        break;
+    }
+
     case MSG_TAB_LINK: {
         // [36B from][36B to][1B kind][8B unix_ms], from a daemon that granted
         // CAP2_TAB_LINK only. A kind this app does not know is a later daemon's:
@@ -3263,6 +3426,19 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
         break;
     }
 
+    case MSG_TAB_HANDOVER_ANSWER: {
+        // A remote client's answer to an ask of the app's own, for one told to
+        // this connection's daemon and not over: [4B ask_id][1B allow: 0 or 1]
+        if (len != 4 + 1 || payload[4] > 1) {
+            qWarning() << "DaemonClient: TAB_HANDOVER_ANSWER payload is malformed";
+            break;
+        }
+        const quint32 askId = read_u32_le(payload);
+        if (_paneAsks.contains(askId))
+            emit paneAskAnswered(askId, payload[4] == 1);
+        break;
+    }
+
     case MSG_TAB_HANDOVER_DONE: {
         // [4B ask_id][1B TabHandoverOutcome]
         if (len != 4 + 1) {
@@ -3276,9 +3452,11 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
     }
 
     case MSG_TAB_HANDOVER_STATE: {
-        // [2B count] count x { [36B target][36B owner][2B len][owner title] }
+        // [2B count] count x { [36B target][36B owner][2B len][owner title] },
+        // each with [1B flags] last from a daemon that granted CAP2_ORCHESTRATOR.
         // All or nothing: a list cut short would show a handed-over tab as the
         // person's own.
+        const size_t flagsLen = (_capabilities2 & CAP2_ORCHESTRATOR) ? 1 : 0;
         if (len < 2) {
             qWarning() << "DaemonClient: TAB_HANDOVER_STATE payload too short";
             break;
@@ -3292,7 +3470,8 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
             const char *str; uint16_t slen; size_t consumed;
             if (len - pos < 2 * SESSION_ID_LEN ||
                 !read_string(payload + pos + 2 * SESSION_ID_LEN, len - pos - 2 * SESSION_ID_LEN,
-                             &str, &slen, &consumed)) {
+                             &str, &slen, &consumed) ||
+                len - pos - 2 * SESSION_ID_LEN - consumed < flagsLen) {
                 whole = false;
                 break;
             }
@@ -3304,9 +3483,11 @@ void DaemonClient::_dispatchMessage(uint8_t type, const uint8_t *payload, uint32
                 reinterpret_cast<const char *>(payload + pos + SESSION_ID_LEN),
                 static_cast<int>(SESSION_ID_LEN)));
             row.insert(QStringLiteral("ownerTitle"), QString::fromUtf8(str, slen));
+            pos += 2 * SESSION_ID_LEN + consumed;
+            row.insert(QStringLiteral("opened"), flagsLen && (payload[pos] & TAB_HANDOVER_OPENED));
             rows.append(row);
             targets.insert(target);
-            pos += 2 * SESSION_ID_LEN + consumed;
+            pos += flagsLen;
         }
         if (!whole || pos != len) {
             qWarning() << "DaemonClient: TAB_HANDOVER_STATE rows do not fit the payload";

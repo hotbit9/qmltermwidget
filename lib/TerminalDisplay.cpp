@@ -2403,6 +2403,7 @@ void TerminalDisplay::updateImageSize()
       _screenWindow &&
       !_screenWindowResizeFrozen &&
       m_session &&
+      !_onlooker &&
       oldlin > 1 &&
       oldcol > 1 &&
       m_session->shouldDeferResize(_lines, _columns);
@@ -5452,7 +5453,7 @@ bool AutoScrollHandler::eventFilter(QObject* watched,QEvent* event)
 
 void TerminalDisplay::emitCurrentSizeIfActive()
 {
-    if (!_sessionSizeActive && !_backgroundSizeActive)
+    if (_onlooker || (!_sessionSizeActive && !_backgroundSizeActive))
         return;
 
     _lastEmittedHeight = _contentHeight;
@@ -5495,6 +5496,20 @@ void TerminalDisplay::setSessionSizeActive(bool active)
         emitCurrentSizeIfActive();
         scheduleVisibleRepaint();
     }
+}
+
+void TerminalDisplay::setOnlooker(bool onlooker)
+{
+    if (_onlooker == onlooker)
+        return;
+    _onlooker = onlooker;
+    emit onlookerChanged();
+}
+
+QSize TerminalDisplay::sessionSize() const
+{
+    const Screen *screen = _screenWindow ? _screenWindow->screen() : nullptr;
+    return screen ? QSize(screen->getColumns(), screen->getLines()) : QSize();
 }
 
 void TerminalDisplay::setBackgroundSizeActive(bool active)
@@ -6415,11 +6430,11 @@ void TerminalDisplay::setColorScheme(const QString &name)
         setFillColor(cs->backgroundColor());
         _colorScheme = name;
 
-        // Re-apply the default-foreground override (if enabled) so a scheme
-        // reload doesn't clobber the profile "Font color" for preserveAnsiColors
-        // profiles.  No-op when the override is disabled.
-        if (_defaultForegroundEnabled && _defaultForegroundColor.isValid())
-            setForegroundColor(_defaultForegroundColor);
+        // Re-apply the default color overrides (if enabled) so a scheme
+        // reload doesn't clobber the profile "Font color" and "Background" for
+        // preserveAnsiColors profiles.
+        if (_defaultForegroundEnabled)
+            applyDefaultColorOverrides();
 
         emit colorSchemeChanged();
     }
@@ -6435,7 +6450,7 @@ void TerminalDisplay::setDefaultForegroundColorEnabled(bool enabled)
     if (_defaultForegroundEnabled == enabled)
         return;
     _defaultForegroundEnabled = enabled;
-    applyDefaultForegroundOverride();
+    applyDefaultColorOverrides();
     emit defaultForegroundColorChanged();
 }
 
@@ -6449,22 +6464,42 @@ void TerminalDisplay::setDefaultForegroundColor(const QColor &color)
     if (_defaultForegroundColor == color)
         return;
     _defaultForegroundColor = color;
-    applyDefaultForegroundOverride();
+    applyDefaultColorOverrides();
     emit defaultForegroundColorChanged();
 }
 
-// Apply or clear the default-foreground (uncolored text) override against
-// color-table index DEFAULT_FORE_COLOR.  Explicit ANSI/256/truecolor cells
-// are unaffected — only the default foreground entry is touched.
-void TerminalDisplay::applyDefaultForegroundOverride()
+QColor TerminalDisplay::defaultBackgroundColor() const
 {
-    if (_defaultForegroundEnabled && _defaultForegroundColor.isValid()) {
-        setForegroundColor(_defaultForegroundColor);
-        return;
-    }
+    return _defaultBackgroundColor;
+}
 
-    // Disabled (or invalid): restore the active color scheme's foreground.
-    // Re-resolve the scheme so its fg is authoritative; if no scheme is set
+void TerminalDisplay::setDefaultBackgroundColor(const QColor &color)
+{
+    if (_defaultBackgroundColor == color)
+        return;
+    _defaultBackgroundColor = color;
+    applyDefaultColorOverrides();
+    emit defaultBackgroundColorChanged();
+}
+
+// Apply or clear the overrides of the default foreground (uncolored text) and
+// background against color-table indexes DEFAULT_FORE_COLOR and
+// DEFAULT_BACK_COLOR.  Explicit ANSI/256/truecolor cells are unaffected.
+void TerminalDisplay::applyDefaultColorOverrides()
+{
+    const bool fore = _defaultForegroundEnabled && _defaultForegroundColor.isValid();
+    const bool back = _defaultForegroundEnabled && _defaultBackgroundColor.isValid();
+    if (fore)
+        setForegroundColor(_defaultForegroundColor);
+    if (back) {
+        setBackgroundColor(_defaultBackgroundColor);
+        setFillColor(_defaultBackgroundColor);
+    }
+    if (fore && back)
+        return;
+
+    // Disabled (or invalid): restore the active color scheme's own.
+    // Re-resolve the scheme so it is authoritative; if no scheme is set
     // yet, leave the table as-is (next setColorScheme() establishes it).
     if (_colorScheme.isEmpty())
         return;
@@ -6477,7 +6512,12 @@ void TerminalDisplay::applyDefaultForegroundOverride()
     if (cs) {
         ColorEntry table[TABLE_COLORS];
         cs->getColorTable(table);
-        setForegroundColor(table[DEFAULT_FORE_COLOR].color);
+        if (!fore)
+            setForegroundColor(table[DEFAULT_FORE_COLOR].color);
+        if (!back) {
+            setBackgroundColor(table[DEFAULT_BACK_COLOR].color);
+            setFillColor(cs->backgroundColor());
+        }
     }
 }
 

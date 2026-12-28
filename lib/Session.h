@@ -440,7 +440,7 @@ public:
 
     /**
      * Returns the terminal's RENDERED conversation as plain UTF-8 text (escape
-     * codes / colours already resolved by the emulator). Decodes the most
+     * codes / colors already resolved by the emulator). Decodes the most
      * recent @p maxLines lines of the CURRENT screen (history + visible, or the
      * alt screen for a fullscreen TUI). Used to fingerprint a `claude` session
      * so the daemon can match it against the local Claude .jsonl transcripts.

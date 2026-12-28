@@ -278,8 +278,8 @@ constexpr int kAutoAnswerFgRetryMs = 1000;
 ///
 /// Still there is not yet waiting: an AI's reply that quotes a prompt reads the
 /// same and stays, and every answer goes to the input box under it. Claude Code
-/// has the cursor on option 1 while its box waits (in every recording of one,
-/// core/autoanswer_fixtures, and as read off live tabs), so its box is answered
+/// has the cursor on option 1 while its box waits (in every recording of one
+/// and as read off live tabs), so its box is answered
 /// only with the cursor at it (autoAnswerCursorAtPrompt), and then there is no
 /// last try: a box is never left waiting.
 constexpr int kAutoAnswerRecheckFirstMs = 1000;

@@ -281,6 +281,14 @@ ScreenWindow* Emulation::createWindow()
     return window;
 }
 
+void Emulation::removeWindow(ScreenWindow *window)
+{
+    if (!_windows.removeOne(window))
+        return;
+    ExtendedCharTable::instance.windows.remove(window);
+    delete window;
+}
+
 Emulation::~Emulation()
 {
   QListIterator<ScreenWindow*> windowIter(_windows);
