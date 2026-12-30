@@ -1156,6 +1156,16 @@ QKeyEvent * Vt102Emulation::remapKeyModifiersForMac(QKeyEvent *event) {
                       event->text(), event->isAutoRepeat(), event->count());
 }
 
+// Whether `text`, of a key pressed with Option held, is a character the
+// keyboard's layout gives with Option, such as | and \ on a German one: it is
+// sent alone, as after ESC a shell does not type it. Not a control character
+// (Return), nor a letter or digit of ASCII, which a key gives without Option.
+static bool isOptionCharacter(const QString &text)
+{
+    const QChar c = text.at(0);
+    return c.isSurrogate() || (c.unicode() < 0x80 ? c.isPunct() || c.isSymbol() : c.isPrint());
+}
+
 void Vt102Emulation::sendKeyEvent(QKeyEvent* origEvent, bool fromPaste)
 {
     QScopedPointer<QKeyEvent> event(remapKeyModifiersForMac(origEvent));
@@ -1205,7 +1215,7 @@ void Vt102Emulation::sendKeyEvent(QKeyEvent* origEvent, bool fromPaste)
                                 entry.stateMask() & KeyboardTranslator::AnyModifierState;
 
         if ( modifiers & Qt::AltModifier && !(wantsAltModifier || wantsAnyModifier)
-             && !event->text().isEmpty() )
+             && !event->text().isEmpty() && !isOptionCharacter(event->text()) )
         {
             textToSend.prepend("\033");
         }
