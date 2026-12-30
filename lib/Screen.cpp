@@ -1552,6 +1552,16 @@ void Screen::resizeImage(int new_lines, int new_columns)
     // -------------------------------------------------------
     // Step 5: Split into history and screen
     // -------------------------------------------------------
+    // Empty rows under the cursor go first where there is no room for all: kept,
+    // they would push as many from the top into history, blank ones too in a
+    // screen that has nothing yet, and a later resize brings those back above
+    // the prompt.
+    while (newPhysChars.size() > qMax(new_lines, newCuY + 1) && newPhysChars.last().isEmpty()
+           && !(newPhysFlags.last() & (LINE_DOUBLEWIDTH | LINE_DOUBLEHEIGHT))) {
+        newPhysChars.removeLast();
+        newPhysWrapped.removeLast();
+        newPhysFlags.removeLast();
+    }
     int totalNewPhys = newPhysChars.size();
     int newHistCount = qMax(0, totalNewPhys - new_lines);
     int newScrCount = qMin(totalNewPhys, new_lines);
