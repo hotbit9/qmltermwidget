@@ -790,29 +790,6 @@ void DaemonClient::sendPing()
     _sendRawMessage(MSG_PING, payload, sizeof(payload));
 }
 
-void DaemonClient::sendSetTermios(const QByteArray &uuid,
-                                   uint32_t iflag, uint32_t oflag,
-                                   uint32_t cflag, uint32_t lflag,
-                                   uint8_t verase, bool flowControl, bool utf8)
-{
-    if (!isConnected()) return;
-    if (uuid.size() != static_cast<int>(SESSION_ID_LEN)) return;
-
-    // [36B session_id][4B iflag][4B oflag][4B cflag][4B lflag][1B verase][1B flow][1B utf8]
-    uint8_t payload[SESSION_ID_LEN + 19];
-    memcpy(payload, uuid.constData(), SESSION_ID_LEN);
-    size_t p = SESSION_ID_LEN;
-    write_u32_le(payload + p, iflag); p += 4;
-    write_u32_le(payload + p, oflag); p += 4;
-    write_u32_le(payload + p, cflag); p += 4;
-    write_u32_le(payload + p, lflag); p += 4;
-    payload[p++] = verase;
-    payload[p++] = flowControl ? 1 : 0;
-    payload[p++] = utf8 ? 1 : 0;
-
-    _sendRawMessage(MSG_SET_TERMIOS, payload, sizeof(payload));
-}
-
 void DaemonClient::sendFgProcessQuery(const QByteArray &uuid)
 {
     if (!isConnected()) return;

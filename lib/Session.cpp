@@ -2851,7 +2851,7 @@ void Session::putOlderScrollback()
 bool Session::scrollbackDirty() const
 {
     auto *ppty = dynamic_cast<PersistentPty *>(_shellProcess);
-    return ppty ? ppty->scrollbackDirty() : false;
+    return ppty && ppty->scrollbackDirty() && !ppty->isReplaying();
 }
 
 void Session::clearScrollbackDirty()

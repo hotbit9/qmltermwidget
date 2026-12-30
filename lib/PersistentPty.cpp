@@ -26,17 +26,9 @@
 #include <QTimer>
 #include <QPointer>
 #include <QtDebug>
-#include <termios.h>
 
 using namespace Konsole;
 
-// Default termios flags matching openpty() defaults.  The daemon applies
-// these via tcsetattr(); only VERASE, flow_control, and utf8 vary per call.
-static constexpr uint32_t kDefaultIflag = ICRNL | IXON | IXOFF | IMAXBEL;
-static constexpr uint32_t kDefaultOflag = OPOST | ONLCR;
-static constexpr uint32_t kDefaultCflag = CS8 | CREAD | CLOCAL;
-static constexpr uint32_t kDefaultLflag = ISIG | ICANON | ECHO | ECHOE | ECHOK
-                                        | ECHOKE | ECHOCTL | IEXTEN;
 static constexpr uint16_t kFallbackRows = 24;
 static constexpr uint16_t kFallbackCols = 80;
 
@@ -171,8 +163,11 @@ int PersistentPty::start(const QString &program, const QStringList &args,
     _pendingScrollback.clear();
     _pendingCreatedAt = 0;
 
+    // The terminal's modes are left as the daemon made them (openpty): the
+    // program runs already, and modes sent now may land on top of those it has
+    // set, as a shell's at its first prompt, whose arrow keys would then be
+    // echoed (^[[D) until the next one.
     _attached = true;
-    _sendTermiosIfAttached();
     return 0;
 }
 
@@ -250,7 +245,6 @@ QSize PersistentPty::windowSize() const
 void PersistentPty::setFlowControlEnabled(bool on)
 {
     _flowControl = on;
-    _sendTermiosIfAttached();
 }
 
 bool PersistentPty::flowControlEnabled() const
@@ -261,7 +255,6 @@ bool PersistentPty::flowControlEnabled() const
 void PersistentPty::setErase(char erase)
 {
     _eraseChar = erase;
-    _sendTermiosIfAttached();
 }
 
 char PersistentPty::erase() const
@@ -342,8 +335,8 @@ bool PersistentPty::waitForFinished(int msecs)
 
 void PersistentPty::setUtf8Mode(bool on)
 {
-    _utf8 = on;
-    _sendTermiosIfAttached();
+    Q_UNUSED(on)
+    // No-op: the terminal's modes are its program's (see start())
 }
 
 void PersistentPty::lockPty(bool lock)
@@ -402,10 +395,6 @@ int PersistentPty::attachToSession(const QByteArray &sessionId)
         _sessionId.clear();
         return -1;
     }
-
-    // Don't send SET_TERMIOS here — the daemon already restored the saved
-    // termios from before detach.  Sending default flags would overwrite
-    // raw mode set by TUI apps (e.g. Claude CLI, vim).
 
     // SIGWINCH is deferred to handleReplayEnd() so TUI apps redraw after
     // the scrollback replay is fully processed by the terminal emulator.
@@ -505,18 +494,6 @@ void PersistentPty::_onReconnectFailed(const QString &msg)
     }
 
     emit finished(-2, PtyExitStatus::CrashExit);
-}
-
-// ---------------------------------------------------------------------------
-// Termios sync
-// ---------------------------------------------------------------------------
-
-void PersistentPty::_sendTermiosIfAttached()
-{
-    if (!_attached || _sessionId.isEmpty()) return;
-    DaemonClient::instance()->sendSetTermios(
-        _sessionId, kDefaultIflag, kDefaultOflag, kDefaultCflag, kDefaultLflag,
-        static_cast<uint8_t>(_eraseChar), _flowControl, _utf8);
 }
 
 // ---------------------------------------------------------------------------

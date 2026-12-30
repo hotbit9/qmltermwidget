@@ -219,7 +219,6 @@ private slots:
     void _onReconnectFailed(const QString &msg);
 
 private:
-    void _sendTermiosIfAttached();
     void _writeToScrollbackRing(const char *data, int len);
 
     // Send a resize to the daemon AND update the local _remotePtyRows/Cols
@@ -295,7 +294,6 @@ private:
     int _fgProcessGroup = 0;
     bool _flowControl = true;
     char _eraseChar = 0;
-    bool _utf8 = true;
     bool _replaying = false;
     bool _awaitingLocalSizeAfterAttach = false;  // Attached before the visible view reported its real size
     bool _remoteOwnsSize = false;  // True while a remote client owns the PTY size

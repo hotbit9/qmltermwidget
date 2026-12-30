@@ -637,7 +637,9 @@ public:
 
     /**
      * Returns true if the scrollback ring buffer has been written to since
-     * the last clearScrollbackDirty() call.
+     * the last clearScrollbackDirty() call. Not while a replay is under way,
+     * whose older rows are in the saved copy alone until it has ended
+     * (keepOlderScrollback()): a save then would write that over without them.
      */
     bool scrollbackDirty() const;
 

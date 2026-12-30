@@ -119,10 +119,6 @@ public:
     void sendResize(const QByteArray &uuid, uint16_t rows, uint16_t cols);
     void sendSignal(const QByteArray &uuid, int signal);
     void sendPing();
-    void sendSetTermios(const QByteArray &uuid,
-                        uint32_t iflag, uint32_t oflag,
-                        uint32_t cflag, uint32_t lflag,
-                        uint8_t verase, bool flowControl, bool utf8);
     void sendFgProcessQuery(const QByteArray &uuid);
     void sendList();
     void sendPairingCodeRequest();
