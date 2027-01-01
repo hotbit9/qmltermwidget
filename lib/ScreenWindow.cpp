@@ -347,6 +347,7 @@ void ScreenWindow::notifyOutputChanged()
         _currentLine = qMin( _currentLine , _screen->getHistLines() );
     }
 
+    _screen->restoreSelection();
     _bufferNeedsUpdate = true;
 
     emit outputChanged();

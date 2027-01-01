@@ -2126,7 +2126,7 @@ void Screen::checkSelection(int from, int to)
     int scr_TL = loc(0, history->getLines());
     //Clear entire selection if it overlaps region [from, to]
     if ( (selBottomRight >= (from+scr_TL)) && (selTopLeft <= (to+scr_TL)) )
-        clearSelection();
+        dropSelection();
 }
 
 static inline bool isRegionalIndicator(wchar_t c)
@@ -2474,7 +2474,7 @@ void Screen::clearImage(int loca, int loce, char c)
     //Clear entire selection if it overlaps region to be moved...
     if ( (selBottomRight > (loca+scr_TL) )&&(selTopLeft < (loce+scr_TL)) )
     {
-        clearSelection();
+        dropSelection();
     }
 
     int topLine = loca/columns;
@@ -2517,6 +2517,38 @@ void Screen::moveImage(int dest, int sourceBegin, int sourceEnd)
 
     int lines=(sourceEnd-sourceBegin)/columns;
 
+    // Adjust selection to follow scroll, before the text under it moves.
+    if (selBegin != -1)
+    {
+        const bool beginIsTL = (selBegin == selTopLeft);
+        const int diff = dest - sourceBegin; // Scroll by this amount
+        const int scr_TL = loc(0,history->getLines());
+        const int srca = sourceBegin+scr_TL; // Translate index from screen to global
+        const int srce = sourceEnd+scr_TL; // Translate index from screen to global
+        // An end that moves goes along; one that is moved over is lost.
+        bool lost = false;
+        auto moved = [&](int pos) {
+            if (pos >= srca && pos <= srce)
+                return pos + diff;
+            if (pos >= srca+diff && pos <= srce+diff)
+                lost = true;
+            return pos;
+        };
+        const int topLeft = moved(selTopLeft);
+        const int bottomRight = moved(selBottomRight);
+
+        if (lost || bottomRight < 0)
+        {
+            dropSelection();
+        }
+        else
+        {
+            selTopLeft = qMax(0, topLeft);
+            selBottomRight = bottomRight;
+            selBegin = beginIsTL ? selTopLeft : selBottomRight;
+        }
+    }
+
     //move screen image and line properties:
     //the source and destination areas of the image may overlap,
     //so it matters that we do the copy in the right order -
@@ -2549,43 +2581,6 @@ void Screen::moveImage(int dest, int sourceBegin, int sourceEnd)
         lastPos += diff;
         if ((lastPos < 0) || (lastPos >= (lines*columns)))
             lastPos = -1;
-    }
-
-    // Adjust selection to follow scroll.
-    if (selBegin != -1)
-    {
-        bool beginIsTL = (selBegin == selTopLeft);
-        int diff = dest - sourceBegin; // Scroll by this amount
-        int scr_TL=loc(0,history->getLines());
-        int srca = sourceBegin+scr_TL; // Translate index from screen to global
-        int srce = sourceEnd+scr_TL; // Translate index from screen to global
-        int desta = srca+diff;
-        int deste = srce+diff;
-
-        if ((selTopLeft >= srca) && (selTopLeft <= srce))
-            selTopLeft += diff;
-        else if ((selTopLeft >= desta) && (selTopLeft <= deste))
-            selBottomRight = -1; // Clear selection (see below)
-
-        if ((selBottomRight >= srca) && (selBottomRight <= srce))
-            selBottomRight += diff;
-        else if ((selBottomRight >= desta) && (selBottomRight <= deste))
-            selBottomRight = -1; // Clear selection (see below)
-
-        if (selBottomRight < 0)
-        {
-            clearSelection();
-        }
-        else
-        {
-            if (selTopLeft < 0)
-                selTopLeft = 0;
-        }
-
-        if (beginIsTL)
-            selBegin = selTopLeft;
-        else
-            selBegin = selBottomRight;
     }
 }
 
@@ -2681,6 +2676,39 @@ void Screen::clearSelection()
     selBottomRight = -1;
     selTopLeft = -1;
     selBegin = -1;
+    _dropped = {};
+}
+
+void Screen::dropSelection()
+{
+    if (!isSelectionValid())
+        return;
+    _dropped.text = selectedText(true);
+    _dropped.oneLine = selectedText(false);
+    _dropped.begin = selBegin;
+    _dropped.topLeft = selTopLeft;
+    _dropped.bottomRight = selBottomRight;
+    _dropped.since.start();
+    selBegin = selTopLeft = selBottomRight = -1;
+}
+
+void Screen::setProgramSelection(const QString& text)
+{
+    clearSelection();
+    _dropped.text = text;
+    _dropped.oneLine = QString(text).remove(QLatin1Char('\n'));
+}
+
+void Screen::restoreSelection()
+{
+    if (selBegin != -1 || _dropped.begin == -1 || _dropped.expired()
+        || _dropped.bottomRight >= loc(0, history->getLines() + lines))
+        return;
+    selBegin = _dropped.begin;
+    selTopLeft = _dropped.topLeft;
+    selBottomRight = _dropped.bottomRight;
+    if (selectedText(true) != _dropped.text)
+        selBegin = selTopLeft = selBottomRight = -1;
 }
 
 void Screen::getSelectionStart(int& column , int& line) const
@@ -2770,6 +2798,12 @@ bool Screen::isSelected( const int x,const int y) const
 
 QString Screen::selectedText(bool preserveLineBreaks) const
 {
+    if (!isSelectionValid()) {
+        if (_dropped.expired())
+            return QString();
+        return preserveLineBreaks ? _dropped.text : _dropped.oneLine;
+    }
+
     QString result;
     QTextStream stream(&result, QIODevice::ReadWrite);
 

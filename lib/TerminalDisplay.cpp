@@ -123,7 +123,6 @@ const ColorEntry Konsole::base_color_table[TABLE_COLORS] =
 // scroll increment used when dragging selection at top/bottom of window.
 
 // static
-bool TerminalDisplay::_antialiasText = true;
 bool TerminalDisplay::HAVE_TRANSPARENCY = false;
 
 // we use this to force QPainter to display text in LTR mode
@@ -345,14 +344,21 @@ void TerminalDisplay::calDrawTextAdditionHeight(QPainter& painter)
     _drawTextTestFlag = false;
 }
 
+void TerminalDisplay::setAntialias(bool antialias)
+{
+    if (_antialiasText != antialias) {
+        _antialiasText = antialias;
+        setVTFont(font()); // Trigger an update.
+    }
+}
+
 void TerminalDisplay::setVTFont(const QFont& f)
 {
   QFont font = f;
 
   // hint that text should be drawn without anti-aliasing.
   // depending on the user's font configuration, this may not be respected
-  if (!_antialiasText)
-      font.setStyleStrategy( QFont::NoAntialias );
+  font.setStyleStrategy(_antialiasText ? QFont::PreferDefault : QFont::NoAntialias);
 
   // experimental optimization.  Konsole assumes that the terminal is using a
   // mono-spaced font, in which case kerning information should have no effect.
@@ -3880,7 +3886,8 @@ void TerminalDisplay::extendSelection( const QPoint& position )
 
   if (here == ohere) return; // It's not left, it's not right.
 
-  if ( _actSel < 2 || swapping )
+  // From its start again, too, where a program wrote over it meanwhile.
+  if ( _actSel < 2 || swapping || !_screenWindow->screen()->isSelectionValid() )
   {
     if ( _columnSelectionMode && !_lineSelectionMode && !_wordSelectionMode )
     {
@@ -5531,9 +5538,11 @@ void TerminalDisplay::geometryChange(const QRectF &newGeometry, const QRectF &ol
         resizeEvent(NULL);
         // Force FBO reallocation at the new size to prevent Qt from
         // stretching the old texture to fit the new geometry during resize.
+        // Not as it only moves: the size QML gives a low resolution font's
+        // texture is bound to this item's, and would not be set again.
         QSize newTexSize(qMax(1, (int)newGeometry.width()),
                          qMax(1, (int)newGeometry.height()));
-        if (textureSize() != newTexSize)
+        if (newGeometry.size() != oldGeometry.size() && textureSize() != newTexSize)
             setTextureSize(newTexSize);
         if (_sessionSizeActive && isVisible() && _screenWindow)
             scheduleVisibleRepaint();

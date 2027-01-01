@@ -24,6 +24,7 @@
 #define SCREEN_H
 
 // Qt
+#include <QElapsedTimer>
 #include <QRect>
 #include <QSet>
 #include <QTextStream>
@@ -606,8 +607,23 @@ public:
      */
     void getSelectionEnd(int& column , int& line) const;
 
-    /** Clears the current selection */
+    /** Whether text is selected now; not one written over (selectedText()). */
+    bool isSelectionValid() const;
+
+    /** Clears the current selection, and the text of one written over. */
     void clearSelection();
+
+    /**
+     * Takes @p text as what is selected, until the next clearSelection(): a
+     * program that has the mouse picked it, and draws it picked itself.
+     */
+    void setProgramSelection(const QString& text);
+
+    /**
+     * Puts a selection that was written over back once the same text is in its
+     * place again: a program that redraws its rows writes the same ones.
+     */
+    void restoreSelection();
 
     /**
       *  Returns true if the character at (@p column, @p line) is part of the
@@ -616,7 +632,8 @@ public:
     bool isSelected(const int column,const int line) const;
 
     /**
-     * Convenience method.  Returns the currently selected text.
+     * Convenience method.  Returns the currently selected text, or, for a
+     * while, that of a selection a program has written over since.
      * @param preserveLineBreaks Specifies whether new line characters should
      * be inserted into the returned text at the end of each terminal line.
      */
@@ -811,7 +828,6 @@ private:
     void updateEffectiveRendition();
     void reverseRendition(Character& p) const;
 
-    bool isSelectionValid() const;
     // copies text from 'startIndex' to 'endIndex' to a stream
     // startIndex and endIndex are positions generated using the loc(x,y) macro
     void writeToStream(TerminalCharacterDecoder* decoder, int startIndex,
@@ -901,6 +917,17 @@ private:
     int selTopLeft;    // TopLeft Location.
     int selBottomRight;    // Bottom Right Location.
     bool blockSelectionMode;  // Column selection mode
+
+    // Takes the selection away as a program is about to write over it, its
+    // text still there, and keeps what it was.
+    void dropSelection();
+    struct {
+        int begin = -1, topLeft = -1, bottomRight = -1;
+        QString text, oneLine;  // with its line breaks, and without
+        QElapsedTimer since;    // not started for a program's own selection
+        // Kept long enough to copy it; then nothing on the screen tells of it.
+        bool expired() const { return since.isValid() && since.hasExpired(30000); }
+    } _dropped;
 
     // effective colors and rendition ------------
     CharacterColor effectiveForeground; // These are derived from

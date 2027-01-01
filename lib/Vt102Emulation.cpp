@@ -263,6 +263,7 @@ void Vt102Emulation::initTokenizer()
 #define Xpe        (tokenBufferPos >= 2 && tokenBuffer[1] == ']')
 #define Xte        (Xpe      && (cc ==  7 || (prevCC == 27 && cc == 92) )) // 27, 92 => "\e\\" (ST, String Terminator)
 #define Xln        (tokenBufferPos == 4 && Xpe && tokenBuffer[2] == '8' && tokenBuffer[3] == ';') // in the text of an OSC 8
+#define Xcb        (tokenBufferPos == 5 && Xpe && tokenBuffer[2] == '5' && tokenBuffer[3] == '2' && tokenBuffer[4] == ';') // in the text of an OSC 52
 #define ces(C)     (cc < 256 && (charClass[cc] & (C)) == (C) && !Xte)
 
 #define CNTL(c) ((c)-'@')
@@ -272,9 +273,9 @@ void Vt102Emulation::initTokenizer()
 // process an incoming unicode character
 void Vt102Emulation::receiveChar(wchar_t cc)
 {
-  if (Xln)
+  if (Xln || Xcb)
   {
-    receiveLinkChar(cc);
+    receiveLongText(cc);
     return;
   }
 
@@ -314,7 +315,7 @@ void Vt102Emulation::receiveChar(wchar_t cc)
     if (lec(1,0,ESC+128)) { s[0] = ESC; receiveChar('['); return; }
     if (les(2,1,GRP)) { return; }
     if (Xte         ) { processWindowAttributeChange(); resetTokenizer(); return; }
-    if (Xpe         ) { prevCC = cc; if (Xln) _linkText.resize(0); return; }
+    if (Xpe         ) { prevCC = cc; if (Xln || Xcb) _longText.resize(0); return; }
     if (lec(3,2,'?')) { return; }  // CSI private parameter prefixes:
     if (lec(3,2,'>')) { return; }  // ECMA-48 defines < = > ? (0x3C–0x3F)
     if (lec(3,2,'!')) { return; }  // as private-use bytes in CSI sequences.
@@ -398,32 +399,39 @@ void Vt102Emulation::receiveChar(wchar_t cc)
   }
 }
 
-// Takes the next character of the text of an OSC 8, up to the BEL or ST that
-// ends it. An end that never comes must not cost the output after it, so a new
-// line or another escape sequence, which no address holds, ends it as well: the
-// link is dropped then, and the character handled as anywhere else.
-void Vt102Emulation::receiveLinkChar(wchar_t cc)
+// Takes the next character of the text of an OSC 8 or 52, up to the BEL or ST
+// that ends it. An end that never comes must not cost the output after it, so a
+// new line or another escape sequence, which neither holds, ends it as well: the
+// text is dropped then, and the character handled as anywhere else.
+void Vt102Emulation::receiveLongText(wchar_t cc)
 {
+  const bool link = Xln;
   const bool escaped = prevCC == ESC;
   prevCC = cc;
   if (cc == 7 || (escaped && cc == '\\'))
   {
     resetTokenizer();
-    processLink();
+    if (link)
+      processLink();
+    else
+      processCopiedText();
+    _longText.clear(); // it may be large
   }
   else if (escaped || (cc >= CNTL('J') && cc <= CNTL('M')) || cc == CNTL('X') || cc == CNTL('Z'))
   {
     resetTokenizer();
-    _currentScreen->setCurrentLink();
+    _longText.clear();
+    if (link)
+      _currentScreen->setCurrentLink();
     if (escaped)
       receiveChar(ESC);
     receiveChar(cc);
   }
-  else if (cc != ESC && _linkText.size() <= MAX_LINK_TEXT)
+  else if (cc != ESC && _longText.size() <= (link ? MAX_LINK_TEXT : MAX_COPIED_TEXT))
   {
-    // An address is plain ASCII: what is not is taken for a space, with which
-    // processLink() finds it not valid.
-    _linkText += QLatin1Char(cc > ' ' && cc < DEL ? char(cc) : ' ');
+    // Both are plain ASCII: what is not is taken for a space, with which the
+    // text is found not valid.
+    _longText += QLatin1Char(cc > ' ' && cc < DEL ? char(cc) : ' ');
   }
 }
 
@@ -433,11 +441,11 @@ void Vt102Emulation::receiveLinkChar(wchar_t cc)
 // long is not cut. After any other the text is no link, nor part of the last one.
 void Vt102Emulation::processLink()
 {
-  const int split = _linkText.indexOf(QLatin1Char(';'));
-  const QString address = _linkText.mid(split + 1);
+  const int split = _longText.indexOf(QLatin1Char(';'));
+  const QString address = _longText.mid(split + 1);
   const QUrl url(address, QUrl::StrictMode);
   const QString scheme = url.scheme();
-  if (split < 0 || _linkText.size() > MAX_LINK_TEXT || address.size() > MAX_LINK_ADDRESS
+  if (split < 0 || _longText.size() > MAX_LINK_TEXT || address.size() > MAX_LINK_ADDRESS
       || !url.isValid() || url.host().isEmpty()
       || (scheme != QLatin1String("http") && scheme != QLatin1String("https")))
   {
@@ -446,7 +454,7 @@ void Vt102Emulation::processLink()
   }
 
   QString id;
-  const QStringList parameters = _linkText.left(split).split(QLatin1Char(':'));
+  const QStringList parameters = _longText.left(split).split(QLatin1Char(':'));
   for (const QString& parameter : parameters)
   {
     if (parameter.startsWith(QLatin1String("id=")))
@@ -454,6 +462,24 @@ void Vt102Emulation::processLink()
   }
   // QUrl gives the scheme in lower case, as those who read the address expect it
   _currentScreen->setCurrentLink(scheme + address.mid(scheme.size()), id);
+}
+
+// OSC 52, "targets;base64": what a program that has the mouse gives to the
+// clipboard, as Claude Code does with the text picked in it. Not put there, for
+// what a program prints, perhaps on a server, is not to be trusted with it: it
+// is the selection, for the person to copy. A request to read the clipboard
+// ("?") is never answered.
+void Vt102Emulation::processCopiedText()
+{
+  if (!getMode(MODE_Mouse1000) && !getMode(MODE_Mouse1002) && !getMode(MODE_Mouse1003))
+    return;
+  const int split = _longText.indexOf(QLatin1Char(';'));
+  if (split < 0 || _longText.size() > MAX_COPIED_TEXT)
+    return;
+  const auto text = QByteArray::fromBase64Encoding(_longText.mid(split + 1).toLatin1(),
+                                                   QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
+  if (text && !text.decoded.isEmpty())
+    _currentScreen->setProgramSelection(QString::fromUtf8(text.decoded));
 }
 
 void Vt102Emulation::processWindowAttributeChange()
